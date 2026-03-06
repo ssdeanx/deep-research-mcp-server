@@ -47,19 +47,18 @@ export class OutputManager {
 
   private flushLogs() {
     try {
-      process.stdout.write(TERMINAL_CONTROLS.savePos);
-      process.stdout.write(this.logQueue.join('\n') + '\n');
+      // Use stderr to avoid corrupting MCP stdio protocol (stdout is reserved for JSON-RPC)
+      process.stderr.write(this.logQueue.join('\n') + '\n');
       this.logQueue = [];
     } finally {
       if (this.logTimer) {
         clearTimeout(this.logTimer);
       }
-      process.stdout.write(TERMINAL_CONTROLS.restorePos);
     }
   }
 
   static logCacheEviction(value: unknown) {
-    console.log(`Cache evicted: ${JSON.stringify(value)}`);
+    console.error(`Cache evicted: ${JSON.stringify(value)}`);
   }
   
   updateProgress(progress: ResearchProgress) {

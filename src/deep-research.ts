@@ -8,6 +8,7 @@ import { RecursiveCharacterTextSplitter, SemanticTextSplitter } from './ai/text-
 import { OutputManager } from './output-manager.js';
 import { generateGeminiPrompt, learningPromptTemplate, serpQueryPromptTemplate, systemPrompt } from './prompt.js';
 import { extractJsonFromText, isValidJSON, safeParseJSON, stringifyJSON } from './utils/json.js';
+import { isRateLimitError, rateLimitSummary } from './utils/errors.js';
 import { sanitizeReportContent } from './utils/sanitize.js';
 
 const output = new OutputManager();
@@ -24,6 +25,7 @@ export interface ResearchResult {
   visitedUrls: string[];
   firecrawlResults: SearchResponse; // Use actual Firecrawl type
   analysis: string;
+  errors?: string[]; // Surfaced errors (e.g. rate limits) for caller visibility
 }
 
 export interface ProcessResult {
@@ -36,6 +38,7 @@ export interface ProcessResult {
   learnings: string[];
   visitedUrls: string[];
   firecrawlResults: SearchResponse;
+  errors?: string[];
 }
 
 export interface ResearchProgress {
@@ -165,11 +168,11 @@ async function generateSerpQueries({
     try {
       const cachedResult = serpQueryCache.get(cacheKey);
       if (cachedResult) {
-        output.log("Cache hit:", { key: cacheKey });
+        output.log('Cache hit:', { key: cacheKey });
         return cachedResult;
       }
     } catch (e) {
-      output.log("Cache error:", { error: e instanceof Error ? e.message : 'Unknown cache error' });
+      output.log('Cache error:', { error: e instanceof Error ? e.message : 'Unknown cache error' });
     }
 
     output.log(`Generating SERP queries for key: ${cacheKey}`);
@@ -190,15 +193,20 @@ async function generateSerpQueries({
     output.log(`generateSerpQueries prompt: ${finalPrompt}`);
     let jsonString: string = '{}';
     try {
-      const geminiText = await callGeminiProConfigurable(finalPrompt, { tools: [{ googleSearch: {} }] });
+      const geminiText = await callGeminiProConfigurable(finalPrompt, { json: true });
+      output.log(`[DEBUG] SERP raw response (first 500 chars): ${typeof geminiText === 'string' ? geminiText.substring(0, 500) : 'NOT A STRING'}`);
       if (typeof geminiText === 'string') {
         jsonString = geminiText;
       } else {
-        output.log("Error: Gemini response text is not a string or is missing.");
+        output.log('Error: Gemini response text is not a string or is missing.');
       }
     } catch (err) {
-      output.log("Gemini error:", { error: err instanceof Error ? err.message : 'Unknown error' });
-      output.log('Error in generateSerpQueries:', { error: err instanceof Error ? err.message : 'Unknown error' });
+      if (isRateLimitError(err)) {
+        output.log('Rate limit exceeded during SERP query generation', { detail: rateLimitSummary(err) });
+        throw err;
+      }
+      const errMsg = err instanceof Error ? err.message : String(err);
+      output.log('Gemini error:', { error: errMsg });
       jsonString = '{}';
     }
     if (!isValidJSON(jsonString)) {
@@ -207,8 +215,13 @@ async function generateSerpQueries({
     const rawQueriesJSON = extractJsonFromText(jsonString);
     let serpQueries: SerpQuery[] = [];
 
-    if (rawQueriesJSON && Array.isArray(rawQueriesJSON)) {
-      serpQueries = rawQueriesJSON
+    // Handle both array format and { queries: [...] } object format
+    const queriesArray = rawQueriesJSON
+      ? (Array.isArray(rawQueriesJSON) ? rawQueriesJSON : rawQueriesJSON?.queries ?? null)
+      : null;
+
+    if (queriesArray && Array.isArray(queriesArray)) {
+      serpQueries = queriesArray
         .slice(0, numQueries)
         .map((rawQuery: unknown) => {
           const queryValue = ((): unknown => {
@@ -226,7 +239,7 @@ async function generateSerpQueries({
         })
         .filter(Boolean) as SerpQuery[];
     } else {
-      output.log("Failed to generate or parse SERP queries from Gemini response, using fallback to empty array.");
+      output.log('Failed to generate or parse SERP queries from Gemini response, using fallback to empty array.');
       serpQueries = [];
     }
 
@@ -247,8 +260,12 @@ async function generateSerpQueries({
     return serpQueries;
 
   } catch (error) {
-    output.log("Error in generateSerpQueries:", { error: error instanceof Error ? error.message : 'Unknown error' });
-    return []; // Return an empty array in case of any error during query generation
+    if (isRateLimitError(error)) {
+      output.log('Rate limit exceeded in generateSerpQueries', { detail: rateLimitSummary(error) });
+      throw error;
+    }
+    output.log('Error in generateSerpQueries:', { error: error instanceof Error ? error.message : String(error) });
+    return []; // Return an empty array in case of non-rate-limit errors
   }
 }
 
@@ -333,20 +350,37 @@ async function processSerpResult({
 }
 
 // Insert helper functions before writeFinalReport
+
+// Limit learnings to fit within a reasonable prompt window (~30K chars target)
+function truncateLearnings(learnings: string[], maxChars = 30000): string[] {
+  const result: string[] = [];
+  let totalChars = 0;
+  for (const learning of learnings) {
+    if (totalChars + learning.length > maxChars) break;
+    result.push(learning);
+    totalChars += learning.length;
+  }
+  return result;
+}
+
 // New helper function to generate an outline from the prompt and learnings (schema-based)
 async function generateOutline(prompt: string, learnings: string[]): Promise<string> {
   try {
     const { OutlineJsonSchema: schema } = await import('./types.js');
-    const outlinePrompt = `${systemPrompt()}\n\nBased on the prompt and the following learnings, generate a detailed outline as JSON with an 'outline' array.\nPrompt: ${prompt}\nLearnings:\n${learnings.join("\\n")}`;
-    const json = await callGeminiProConfigurable(outlinePrompt, { json: true, schema, tools: [{ googleSearch: {} }] });
+    const truncated = truncateLearnings(learnings);
+    const outlinePrompt = `${systemPrompt()}\n\nBased on the prompt and the following learnings, generate a detailed outline as JSON with an 'outline' array.\nPrompt: ${prompt}\nLearnings:\n${truncated.join("\n")}`;
+    const json = await callGeminiProConfigurable(outlinePrompt, { json: true, schema });
     let parsed: { outline?: string[] } = {};
     try {
       parsed = JSON.parse(json) as { outline?: string[] };
-    } catch {}
+    } catch (parseErr) {
+      output.log('Failed to parse outline JSON, attempting extraction', { raw: json?.slice(0, 200) });
+      parsed = extractJsonFromText(json) as { outline?: string[] } ?? {};
+    }
     const outline = Array.isArray(parsed.outline) ? parsed.outline : [];
     return outline.length ? outline.join('\n') : 'Outline could not be generated.';
   } catch (error) {
-    output.log('Error in generateOutline:', { error });
+    output.log('Error in generateOutline:', { error: error instanceof Error ? error.message : String(error) });
     return 'Outline could not be generated.';
   }
 }
@@ -354,20 +388,24 @@ async function generateOutline(prompt: string, learnings: string[]): Promise<str
 // New helper function to write a report from the generated outline and learnings (schema-based)
 async function writeReportFromOutline(outline: string, learnings: string[]): Promise<string> {
   const cleanOutline = sanitizeReportContent(outline);
-  const cleanLearnings = learnings.map(sanitizeReportContent);
+  const truncated = truncateLearnings(learnings);
+  const cleanLearnings = truncated.map(sanitizeReportContent);
   try {
     const { SectionsJsonSchema: schema } = await import('./types.js');
-    const reportPrompt = `${systemPrompt()}\n\nUsing the following outline and learnings, produce a JSON with 'sections' (array of markdown strings) and optional 'citations'.\nOutline:\n${cleanOutline}\nLearnings:\n${cleanLearnings.join("\\n")}`;
-    const json = await callGeminiProConfigurable(reportPrompt, { json: true, schema, tools: [{ googleSearch: {} }] });
+    const reportPrompt = `${systemPrompt()}\n\nUsing the following outline and learnings, produce a JSON with 'sections' (array of markdown strings) and optional 'citations'.\nOutline:\n${cleanOutline}\nLearnings:\n${cleanLearnings.join("\n")}`;
+    const json = await callGeminiProConfigurable(reportPrompt, { json: true, schema });
     let parsed: { sections?: string[]; citations?: string[] } = {};
     try {
       parsed = JSON.parse(json) as { sections?: string[]; citations?: string[] };
-    } catch {}
+    } catch (parseErr) {
+      output.log('Failed to parse report JSON, attempting extraction', { raw: json?.slice(0, 200) });
+      parsed = extractJsonFromText(json) as { sections?: string[]; citations?: string[] } ?? {};
+    }
     const body = (parsed.sections ?? []).join('\n\n');
     const citations = parsed.citations?.length ? `\n\nReferences:\n${parsed.citations.map(c => `- ${c}`).join('\n')}` : '';
     return body || `Report could not be generated.${citations}`;
   } catch (error) {
-    output.log('Error in writeReportFromOutline:', { error });
+    output.log('Error in writeReportFromOutline:', { error: error instanceof Error ? error.message : String(error) });
     return 'Report could not be generated.';
   }
 }
@@ -376,15 +414,19 @@ async function writeReportFromOutline(outline: string, learnings: string[]): Pro
 async function generateSummary(learnings: string[]): Promise<string> {
   try {
     const { SummaryJsonSchema: schema } = await import('./types.js');
-    const summaryPrompt = `${systemPrompt()}\n\nReturn JSON with a single 'summary' string for the following learnings:\nLearnings:\n${learnings.join("\\n")}`;
-    const json = await callGeminiProConfigurable(summaryPrompt, { json: true, schema, tools: [{ googleSearch: {} }] });
+    const truncated = truncateLearnings(learnings);
+    const summaryPrompt = `${systemPrompt()}\n\nReturn JSON with a single 'summary' string for the following learnings:\nLearnings:\n${truncated.join("\n")}`;
+    const json = await callGeminiProConfigurable(summaryPrompt, { json: true, schema });
     let parsed: { summary?: string } = {};
     try {
       parsed = JSON.parse(json) as { summary?: string };
-    } catch {}
+    } catch (parseErr) {
+      output.log('Failed to parse summary JSON, attempting extraction', { raw: json?.slice(0, 200) });
+      parsed = extractJsonFromText(json) as { summary?: string } ?? {};
+    }
     return typeof parsed.summary === 'string' ? parsed.summary : 'Summary could not be generated.';
   } catch (error) {
-    output.log('Error in generateSummary:', { error });
+    output.log('Error in generateSummary:', { error: error instanceof Error ? error.message : String(error) });
     return 'Summary could not be generated.';
   }
 }
@@ -393,13 +435,17 @@ async function generateSummary(learnings: string[]): Promise<string> {
 async function generateTitle(prompt: string, learnings: string[]): Promise<string> {
   try {
     const { TitleJsonSchema: schema } = await import('./types.js');
-    const titlePrompt = `${systemPrompt()}\n\nReturn JSON with a single 'title' for a research report based on the prompt and learnings:\nPrompt: ${prompt}\nLearnings:\n${learnings.join("\\n")}`;
-    const json = await callGeminiProConfigurable(titlePrompt, { json: true, schema, tools: [{ googleSearch: {} }] });
+    // Title only needs a few learnings for context
+    const truncated = truncateLearnings(learnings, 5000);
+    const titlePrompt = `${systemPrompt()}\n\nReturn JSON with a single 'title' for a research report based on the prompt and learnings:\nPrompt: ${prompt}\nLearnings:\n${truncated.join("\n")}`;
+    const json = await callGeminiProConfigurable(titlePrompt, { json: true, schema });
     let parsed: { title?: string } = {};
-    try { parsed = JSON.parse(json) as { title?: string }; } catch {}
+    try { parsed = JSON.parse(json) as { title?: string }; } catch {
+      parsed = extractJsonFromText(json) as { title?: string } ?? {};
+    }
     return typeof parsed.title === 'string' ? parsed.title : 'Untitled Research Report';
   } catch (error) {
-    output.log('Error in generateTitle:', { error });
+    output.log('Error in generateTitle:', { error: error instanceof Error ? error.message : String(error) });
     return 'Title could not be generated.';
   }
 }
@@ -445,24 +491,37 @@ async function deepResearch({
   };
 
   if (depth <= 0) {
-    output.log("Reached research depth limit.");
+    output.log('Reached research depth limit.');
     return { content: '', sources: [], methodology: '', limitations: '', citations: [], learnings: [], visitedUrls: [], firecrawlResults: { metadata: {} } as SearchResponse, analysis: '' };
   }
 
   if (visitedUrls.length > 20) {
-    output.log("Reached visited URLs limit.");
+    output.log('Reached visited URLs limit.');
     return { content: '', sources: [], methodology: '', limitations: '', citations: [], learnings: [], visitedUrls: [], firecrawlResults: { metadata: {} } as SearchResponse, analysis: '' };
   }
 
-  const serpQueries = await generateSerpQueries({
-    query,
-    numQueries: breadth,
-    learnings,
-    researchGoal,
-    initialQuery,
-    depth,
-    breadth,
-  });
+  let serpQueries: SerpQuery[];
+  try {
+    serpQueries = await generateSerpQueries({
+      query,
+      numQueries: breadth,
+      learnings,
+      researchGoal,
+      initialQuery,
+      depth,
+      breadth,
+    });
+  } catch (serpError) {
+    output.log('generateSerpQueries failed', { error: serpError instanceof Error ? serpError.message : String(serpError) });
+    return {
+      content: '', sources: [], methodology: '', limitations: '', citations: [],
+      learnings: [], visitedUrls: [],
+      firecrawlResults: { metadata: {} } as SearchResponse, analysis: '',
+      errors: isRateLimitError(serpError)
+        ? [`Rate limit exceeded during SERP query generation: ${rateLimitSummary(serpError)}`]
+        : [`SERP query generation failed: ${(serpError instanceof Error ? serpError.message : String(serpError)).substring(0, 150)}`],
+    };
+  }
 
   const limit = pLimit(ConcurrencyLimit);
   const limitedProcessResult = async (serpQuery: SerpQuery): Promise<ProcessResult> => {
@@ -473,6 +532,8 @@ async function deepResearch({
       output.log(`Generating Gemini prompt for query: ${serpQuery.query}...`);
       const prompt = generateGeminiPrompt({ query: serpQuery.query, researchGoal: serpQuery.researchGoal, learnings });
       output.log(`Gemini Prompt: ${prompt.substring(0, 200)}...`); // Log first 200 chars of prompt
+      // On Gemini 2.x, JSON mode + Google Search grounding are incompatible.
+      // Use grounding (for real web results) without JSON mode; processGeminiResponse handles text->JSON extraction.
       const geminiResponseText = await callGeminiProConfigurable(prompt, { tools: [{ googleSearch: {} }] });
       const geminiResult = await processGeminiResponse(geminiResponseText);
       newLearnings = geminiResult.learnings;
@@ -516,7 +577,8 @@ async function deepResearch({
         }
 
         // Collect URLs from this search, using optional chaining for safety
-        newUrls = compact(firecrawlResult.data.map(item => item.url));
+        const firecrawlUrls = compact(firecrawlResult.data.map(item => item.url));
+        newUrls = [...newUrls, ...firecrawlUrls];
         const newBreadth = Math.ceil(breadth / 2);
         const newDepth = depth - 1;
 
@@ -526,7 +588,11 @@ async function deepResearch({
           result: { ...result, metadata: { success: true, error: '' } } as SearchResponse,
           numLearnings: 3,
         });
-        newLearnings = processResult?.learnings ?? []; // Assign to the outer variable to avoid shadowing
+        // Merge Firecrawl learnings with Gemini grounding learnings (don't overwrite)
+        const firecrawlLearnings = processResult?.learnings ?? [];
+        if (firecrawlLearnings.length > 0) {
+          newLearnings = [...newLearnings, ...firecrawlLearnings];
+        }
 
         const allLearnings = [...learnings, ...newLearnings];
         const allUrls = [...visitedUrls, ...newUrls];
@@ -575,8 +641,8 @@ async function deepResearch({
             methodology: deeper.methodology,
             limitations: deeper.limitations,
             citations: deeper.citations.map(c => c.reference),
-            learnings: deeper.learnings,
-            visitedUrls: deeper.visitedUrls,
+            learnings: [...newLearnings, ...deeper.learnings],
+            visitedUrls: [...newUrls, ...deeper.visitedUrls],
             firecrawlResults: deeper.firecrawlResults,
           };
         } else {
@@ -594,7 +660,12 @@ async function deepResearch({
           };
         }
       } catch (error) {
-        output.log(`Error processing query ${serpQuery.query}: ${error}`);
+        const errMsg = error instanceof Error ? error.message : String(error);
+        if (isRateLimitError(error)) {
+          output.log(`Rate limit exceeded processing query "${serpQuery.query}"`, { detail: rateLimitSummary(error) });
+        } else {
+          output.log(`Error processing query ${serpQuery.query}: ${errMsg}`);
+        }
         return {
           analysis: '',
           content: '',
@@ -604,7 +675,10 @@ async function deepResearch({
           citations: [],
           learnings: [],
           visitedUrls: [],
-          firecrawlResults: { metadata: {} } as SearchResponse
+          firecrawlResults: { metadata: {} } as SearchResponse,
+          errors: isRateLimitError(error)
+            ? [`Rate limit exceeded (query: "${serpQuery.query}"): ${rateLimitSummary(error)}`]
+            : [`Error: ${errMsg.substring(0, 150)}`],
         };
       } finally {
         progress.completedQueries += 1; // Increment completed queries count
@@ -613,7 +687,12 @@ async function deepResearch({
         }
       }
     } catch (error) {
-      output.log(`Error processing query ${serpQuery.query}: ${error}`);
+      const errMsg = error instanceof Error ? error.message : String(error);
+      if (isRateLimitError(error)) {
+        output.log(`Rate limit exceeded for query "${serpQuery.query}"`, { detail: rateLimitSummary(error) });
+      } else {
+        output.log(`Unhandled error for query "${serpQuery.query}": ${errMsg}`);
+      }
       return {
         analysis: '',
         content: '',
@@ -623,7 +702,10 @@ async function deepResearch({
         citations: [],
         learnings: [],
         visitedUrls: [],
-        firecrawlResults: { metadata: {} } as SearchResponse
+        firecrawlResults: { metadata: {} } as SearchResponse,
+        errors: isRateLimitError(error)
+          ? [`Rate limit exceeded (query: "${serpQuery.query}"): ${rateLimitSummary(error)}`]
+          : [`Error: ${errMsg.substring(0, 150)}`],
       };
     }
   };
@@ -634,6 +716,7 @@ async function deepResearch({
 
   visitedUrls = compact(results.flatMap((result: ProcessResult) => result?.visitedUrls));
   learnings = compact(results.flatMap((result: ProcessResult) => result?.learnings));
+  const collectedErrors = compact(results.flatMap((result: ProcessResult) => (result as ProcessResult & { errors?: string[] })?.errors ?? []));
 
   const processedData = {
     analysis: '',
@@ -653,6 +736,7 @@ async function deepResearch({
   return {
     ...processedData,
     firecrawlResults: firecrawlResponse,
+    errors: collectedErrors.length > 0 ? collectedErrors : undefined,
   };
 }
 
@@ -737,9 +821,10 @@ ${learnings.map(learning => `- ${learning}`).join('\n')}
 ${visitedUrls.map(url => `- ${url}`).join('\n')}
 `;
 
-  const finalReportContent = await trimPrompt(finalReport, systemPrompt.length);
+  // Return the full report without truncation — callers handle file output
+  const finalReportContent = finalReport;
 
-  output.log("Final Research Report:", { finalReportContent });
+  output.log("Final Research Report generated", { length: finalReportContent.length });
 
   // 3. Store report in cache
   try {
@@ -753,7 +838,8 @@ ${visitedUrls.map(url => `- ${url}`).join('\n')}
     output.log("Error setting report to cache:", { error: cacheSetError instanceof Error ? cacheSetError.message : 'Unknown error' });
   }
 
-  output.saveResearchReport(finalReportContent);
+  // Note: file output is handled by the caller (mcp-server.ts or run.ts)
+  // to allow configurable output directories.
 
   return finalReportContent;
 }
@@ -767,15 +853,7 @@ export async function research(options: ResearchOptions): Promise<ResearchResult
     learnings: options.existingLearnings || [],
     onProgress: options.onProgress,
   });
-  output.log("Deep research completed. Generating final report...");
-
-  const finalReport = await writeFinalReport({
-    prompt: options.query,
-    learnings: researchResult.learnings,
-    visitedUrls: researchResult.visitedUrls,
-  });
-  output.log("Final report written. Research complete.");
-  output.log(`Final Report: ${finalReport}`); // Log the final report
+  output.log(`Deep research completed. Learnings: ${researchResult.learnings.length}, URLs: ${researchResult.visitedUrls.length}`);
 
   return researchResult;
 }
@@ -806,7 +884,22 @@ interface ProcessedGeminiResponse {
 
 
 async function processGeminiResponse(geminiResponseText: string): Promise<ProcessedGeminiResponse> {
-  const responseData = safeParseJSON<GeminiResponse>(geminiResponseText, { items: [] });
+  // Try direct parse first, then fall back to JSON extraction from mixed text
+  let responseData = safeParseJSON<GeminiResponse>(geminiResponseText, { items: [] });
+  if (!responseData.items || responseData.items.length === 0) {
+    const extracted = extractJsonFromText(geminiResponseText);
+    if (extracted) {
+      // Handle both { items: [...] } and raw array [...] formats
+      if (Array.isArray(extracted)) {
+        responseData = { items: extracted };
+      } else if (extracted.items && Array.isArray(extracted.items)) {
+        responseData = extracted as GeminiResponse;
+      } else {
+        // Single object response — wrap it
+        responseData = { items: [extracted] };
+      }
+    }
+  }
 
   const learnings: string[] = [];
   const urls: string[] = [];

@@ -1,27 +1,52 @@
 export function extractJsonFromText(text: string): any | null {
   if (!text) {
-    return null; // Handle empty input text
+    return null;
   }
   try {
-    // Regex to extract JSON object (using non-greedy match and allowing for whitespace)
-    const jsonRegex = /\{[\s\S]*?\}/; // Non-greedy match for JSON object
-    const match = text.match(jsonRegex);
+    // Strip markdown code fences first
+    const stripped = text.replace(/```(?:json)?\s*\n?/gi, '').replace(/```\s*$/gm, '').trim();
 
-    if (match && match[0]) {
-      const jsonString = match[0];
-      try {
-        return JSON.parse(jsonString); // Attempt to parse the extracted string as JSON
-      } catch (jsonParseError) {
-        console.error("Error parsing JSON string:", jsonParseError);
-        return null; // Return null if JSON parsing fails
+    // Try direct parse first (handles clean JSON responses)
+    try {
+      return JSON.parse(stripped);
+    } catch { /* fall through to bracket matching */ }
+
+    // Find JSON using bracket matching (handles nested objects/arrays)
+    const starts = ['{', '['];
+    const ends: Record<string, string> = { '{': '}', '[': ']' };
+    for (const startChar of starts) {
+      const startIdx = stripped.indexOf(startChar);
+      if (startIdx === -1) continue;
+
+      let depth = 0;
+      let inString = false;
+      let escape = false;
+      for (let i = startIdx; i < stripped.length; i++) {
+        const ch = stripped[i];
+        if (escape) { escape = false; continue; }
+        if (ch === '\\') { escape = true; continue; }
+        if (ch === '"') { inString = !inString; continue; }
+        if (inString) continue;
+        if (ch === startChar) depth++;
+        else if (ch === ends[startChar]) {
+          depth--;
+          if (depth === 0) {
+            const candidate = stripped.substring(startIdx, i + 1);
+            try {
+              return JSON.parse(candidate);
+            } catch {
+              break; // try next start character
+            }
+          }
+        }
       }
-    } else {
-      console.warn("No JSON object found in text using regex.");
-      return null; // Return null if no JSON object is found
     }
-  } catch (regexError) {
-    console.error("Regex error during JSON extraction:", regexError);
-    return null; // Return null if regex matching fails
+
+    console.warn("No valid JSON found in text.");
+    return null;
+  } catch (error) {
+    console.error("Error during JSON extraction:", error);
+    return null;
   }
 }
 

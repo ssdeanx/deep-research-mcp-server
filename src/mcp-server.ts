@@ -8,13 +8,14 @@ import { z } from "zod";
 import { research, writeFinalReport, type ResearchProgress, type ResearchOptions } from "./deep-research.js";
 import { LRUCache } from 'lru-cache';
 import { logger } from './logger.js';
+import { resolveOutputDir, writeResearchOutput } from './utils/output.js';
 
 
 // Get the directory name of the current module
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 
 // Load environment variables from .env.local
-config({ path: resolve(__dirname, '../.env.local') });
+config({ path: resolve(__dirname, '../.env.local'), override: true });
 
 // Log environment variables for debugging (excluding sensitive values)
 logger.info({ env: {
@@ -27,10 +28,14 @@ interface MCPResearchResult {
     metadata: {
         learnings: string[];
         visitedUrls: string[];
+        outputPath?: string;
         stats: {
             totalLearnings: number;
             totalSources: number;
+            reportLength?: number;
+            truncated?: boolean;
         };
+        errors?: string[];
     };
     [key: string]: unknown;
 }
@@ -57,7 +62,7 @@ const server = new McpServer({
 
 // Define the deep research tool (modern API)
 server.registerTool(
-  "deepResearch.run",
+  "deepResearch_run",
   {
     title: "Deep Research",
     description: "Gemini-only deep research pipeline (Google Search grounding + URL context).",
@@ -67,10 +72,11 @@ server.registerTool(
       breadth: z.number().min(1).max(5).optional().describe("How broad to make each research level (1-5)"),
       existingLearnings: z.array(z.string()).optional().describe("Optional learnings to build upon"),
       goal: z.string().optional().describe("Optional goal/brief to steer synthesis"),
+      outputDir: z.string().optional().describe("Absolute path to save output report and learnings. Falls back to OUTPUT_DIR env var, then ./output/"),
       flags: z.object({ grounding: z.boolean().optional(), urlContext: z.boolean().optional() }).optional(),
     }
   },
-  async ({ query, depth, breadth, existingLearnings = [] }): Promise<MCPResearchResult> => {
+  async ({ query, depth, breadth, existingLearnings = [], outputDir }): Promise<MCPResearchResult> => {
     // 1. Create cache key
     const cacheKey = hashKey({ query, depth, breadth, existingLearnings });
 
@@ -102,6 +108,22 @@ server.registerTool(
 
       logger.info({ query }, 'Research completed, generating report...');
 
+      // Surface any errors (e.g. rate limits) that occurred during research
+      const researchErrors = result.errors ?? [];
+      if (researchErrors.length > 0) {
+        logger.warn({ errors: researchErrors }, 'Research completed with errors');
+      }
+
+      // If research returned 0 learnings due to errors, surface that clearly
+      if (result.learnings.length === 0 && researchErrors.length > 0) {
+        const errorSummary = researchErrors.join('\n- ');
+        const errorText = `Research failed — no learnings were collected.\n\nErrors encountered:\n- ${errorSummary}\n\nSuggestions:\n- Check your API key and billing at https://ai.dev/rate-limit\n- Free tier is limited to 20 requests/day/model\n- Try reducing depth/breadth, or wait and retry`;
+        return {
+          content: [{ type: "text", text: errorText }],
+          metadata: { learnings: [], visitedUrls: [], stats: { totalLearnings: 0, totalSources: 0 }, errors: researchErrors }
+        } as MCPResearchResult;
+      }
+
       // Generate final report
       const report = await writeFinalReport({
         prompt: query,
@@ -111,20 +133,44 @@ server.registerTool(
 
       logger.info({ query }, 'Report generated successfully');
 
+      // Write full report to file — prefer parameter > env var > default
+      const resolvedOutputDir = resolveOutputDir(outputDir, resolve(__dirname, '../output'));
+      const { reportPath: outputPath, learningsPath } = await writeResearchOutput({
+        outputDir: resolvedOutputDir,
+        query,
+        report,
+        learnings: result.learnings,
+        visitedUrls: result.visitedUrls,
+        depth: depth ?? 3,
+        breadth: breadth ?? 3,
+      });
+      logger.info({ outputPath, learningsPath }, 'Research output written to files');
+
+      // Build a concise summary for the MCP response (first ~4000 chars + pointer to file)
+      const MAX_INLINE = 4000;
+      const truncated = report.length > MAX_INLINE;
+      const inlineText = truncated
+        ? report.slice(0, MAX_INLINE) + `\n\n---\n*Report truncated. Full report (${report.length} chars) saved to:*\n\`${outputPath}\``
+        : report;
+
       const finalResult: MCPResearchResult = {
         content: [
           {
             type: "text",
-            text: report
+            text: inlineText
           }
         ],
         metadata: {
           learnings: result.learnings,
           visitedUrls: result.visitedUrls,
+          outputPath,
           stats: {
             totalLearnings: result.learnings.length,
-            totalSources: result.visitedUrls.length
-          }
+            totalSources: result.visitedUrls.length,
+            reportLength: report.length,
+            truncated,
+          },
+          ...(researchErrors.length > 0 ? { errors: researchErrors } : {}),
         }
       };
 
@@ -138,7 +184,7 @@ server.registerTool(
       logger.error({ err: errorMessage }, 'Error during deep research');
       return {
         content: [{ type: "text", text: `Error during deep research: ${errorMessage}` }],
-        metadata: { learnings: [], visitedUrls: [], stats: { totalLearnings: 0, totalSources: 0 } }
+        metadata: { learnings: [], visitedUrls: [], stats: { totalLearnings: 0, totalSources: 0 }, errors: [errorMessage] }
       } as MCPResearchResult;
     }
   }

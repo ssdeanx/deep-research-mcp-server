@@ -1,5 +1,6 @@
 import { GoogleGenAI } from "@google/genai";
 import { logger } from "../logger.js";
+import { isRateLimitError, rateLimitSummary } from '../utils/errors.js';
 import { LRUCache } from 'lru-cache';
 import { createHash } from 'node:crypto';
 import { RecursiveCharacterTextSplitter } from './text-splitter.js';
@@ -29,7 +30,7 @@ const MAX_TOKENS = clampNumber(parseInt(process.env.GEMINI_MAX_OUTPUT_TOKENS || 
 const TEMPERATURE = parseFloat(process.env.GEMINI_TEMPERATURE || '0.4');
 const TOP_P = parseFloat(process.env.GEMINI_TOP_P || '0.9');
 const TOP_K = clampNumber(parseInt(process.env.GEMINI_TOP_K || '40', 10), 1, 1000);
-const CANDIDATE_COUNT = clampNumber(parseInt(process.env.GEMINI_CANDIDATE_COUNT || '2', 10), 1, 8);
+const CANDIDATE_COUNT = clampNumber(parseInt(process.env.GEMINI_CANDIDATE_COUNT || '1', 10), 1, 8);
 const THINKING_BUDGET_TOKENS = clampNumber(parseInt(process.env.THINKING_BUDGET_TOKENS || '1500', 10), 0, 8000);
 const ENABLE_URL_CONTEXT = (process.env.ENABLE_URL_CONTEXT || 'true').toLowerCase() === 'true';
 const ENABLE_GEMINI_GOOGLE_SEARCH = (process.env.ENABLE_GEMINI_GOOGLE_SEARCH || 'true').toLowerCase() === 'true';
@@ -121,20 +122,32 @@ async function generateContentInternal(prompt: ContentArg, extra?: GenExtra): Pr
       ? [{ role: 'user', parts: [{ text: prompt }] }]
       : prompt.contents;
 
-  const toolsCombined = [
-    ...defaultTools(),
-    ...(ENABLE_GEMINI_FUNCTIONS ? (extra?.tools || []) : []),
-  ];
+  // Auto-detect JSON+grounding compatibility based on model version.
+  // Gemini 3.x+ supports both simultaneously; Gemini 2.x silently ignores grounding when JSON mode is on.
+  const isJsonMode = extra?.responseMimeType === 'application/json';
+  const modelMajor = parseInt(MODEL.match(/gemini-(\d+)/)?.[1] ?? '0', 10);
+  const supportsJsonAndGrounding = modelMajor >= 3;
+
+  const callerTools = extra?.tools || [];
+  let toolsCombined = [...defaultTools(), ...callerTools];
+  if (isJsonMode && !supportsJsonAndGrounding) {
+    const before = toolsCombined.length;
+    toolsCombined = toolsCombined.filter(t => !('googleSearch' in t));
+    if (toolsCombined.length !== before) {
+      logger.debug({ model: MODEL }, 'Stripped googleSearch — JSON mode incompatible with grounding on Gemini < 3.x');
+    }
+  }
+
   const configObj = baseConfig(extra);
+
   const cacheKey = ENABLE_PROVIDER_CACHE ? hashKey({ MODEL, contents, config: configObj, tools: toolsCombined }) : '';
   if (providerCache && cacheKey) {
     const hit = providerCache.get(cacheKey);
     if (hit) {
-      // Basic hit log
-      logger.info({ key: cacheKey.slice(0,8) }, "[provider-cache] HIT");
+      logger.info({ key: cacheKey.slice(0,8) }, '[provider-cache] HIT');
       return hit;
     } else {
-      logger.info({ key: cacheKey.slice(0,8) }, "[provider-cache] MISS");
+      logger.info({ key: cacheKey.slice(0,8) }, '[provider-cache] MISS');
     }
   }
 
@@ -147,19 +160,28 @@ async function generateContentInternal(prompt: ContentArg, extra?: GenExtra): Pr
     request.tools = toolsCombined;
   }
 
-  const raw = await ai.models.generateContent(request);
+  try {
+    const raw = await ai.models.generateContent(request);
 
-  // Back-compat shim: expose response.text() like older code expects
-  const textVal = extractTextFromRaw(raw as unknown as GenerateRaw);
-  const wrapped = Object.assign({}, raw, {
-    response: {
-      text: async () => textVal,
-    },
-  });
-  if (providerCache) {
-    providerCache.set(cacheKey, wrapped);
+    // Back-compat shim: expose response.text() like older code expects
+    const textVal = extractTextFromRaw(raw as unknown as GenerateRaw);
+    const wrapped = Object.assign({}, raw, {
+      response: {
+        text: async () => textVal,
+      },
+    });
+    if (providerCache) {
+      providerCache.set(cacheKey, wrapped);
+    }
+    return wrapped;
+  } catch (apiErr) {
+    if (isRateLimitError(apiErr)) {
+      logger.error({ model: MODEL, detail: rateLimitSummary(apiErr) }, 'Gemini API rate limit exceeded');
+    } else {
+      logger.error({ err: apiErr instanceof Error ? apiErr.message : String(apiErr) }, 'Gemini API call failed');
+    }
+    throw apiErr;
   }
-  return wrapped;
 }
 
 // Maintain expected exports
@@ -221,7 +243,7 @@ export async function callGeminiProConfigurable(
     { contents: [{ role: 'user', parts: [{ text: prompt }] }] },
     { ...(extra || {}), ...(opts?.tools ? { tools: opts.tools } : {}) }
   );
-  return await wrapped.response.text();
+  return wrapped.response.text();
 }
 
 // Add type export to align with deep-research.ts

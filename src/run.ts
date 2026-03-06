@@ -7,6 +7,7 @@ import {
 } from './deep-research.js';
 import { generateFeedback } from './feedback.js';
 import { OutputManager } from './output-manager.js';
+import { resolveOutputDir, writeResearchOutput } from './utils/output.js';
 
 const output = new OutputManager();
 
@@ -140,9 +141,17 @@ ${
       visitedUrls,
     });
 
-    // Save report to file
-    const reportFilename = 'output.md';
-    await fs.writeFile(reportFilename, report, 'utf-8');
+    // Save report + learnings to OUTPUT_DIR (env) or cwd
+    const outDir = resolveOutputDir();
+    const { reportPath: reportFilename } = await writeResearchOutput({
+      outputDir: outDir,
+      query: combinedQuery,
+      report,
+      learnings,
+      visitedUrls,
+      depth,
+      breadth,
+    });
 
     console.log(`\n\nFinal Report:\n\n${report}`);
     console.log(`\nReport has been saved to ${reportFilename}`);

@@ -6,6 +6,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { research, writeFinalReport, type ResearchProgress, type ResearchOptions } from "./deep-research.js";
+import { validateApiKey } from './ai/providers.js';
 import { LRUCache } from 'lru-cache';
 import { logger } from './logger.js';
 import { resolveOutputDir, writeResearchOutput } from './utils/output.js';
@@ -218,6 +219,29 @@ server.registerResource(
 
 // Start the MCP server
 const transport = new StdioServerTransport();
-server.connect(transport)
-  .then(() => { logger.info('MCP server running'); })
-  .catch((err: Error) => { logger.error({ err }, 'MCP server error'); });
+
+// Validate API key and log tier info before accepting requests
+validateApiKey()
+  .then((info) => {
+    const tierLabel = info.tier === 'free' ? '⚠️  FREE TIER' : info.tier === 'paid' ? '✅ PAID TIER' : 'ℹ️  UNKNOWN TIER';
+    logger.info({
+      model: info.model,
+      displayName: info.displayName,
+      inputTokenLimit: info.inputTokenLimit,
+      outputTokenLimit: info.outputTokenLimit,
+      tier: info.tier,
+      tierDetail: info.tierDetail,
+    }, `API key validated — ${tierLabel}`);
+
+    if (info.tier === 'free') {
+      logger.warn('Free-tier keys have severe rate limits (~20 req/day/model). Research runs will likely fail. See: https://ai.google.dev/pricing');
+    }
+  })
+  .catch((err: Error) => {
+    logger.error({ err: err.message }, 'API key validation failed — server will start but requests may fail');
+  })
+  .finally(() => {
+    server.connect(transport)
+      .then(() => { logger.info('MCP server running'); })
+      .catch((err: Error) => { logger.error({ err }, 'MCP server error'); });
+  });

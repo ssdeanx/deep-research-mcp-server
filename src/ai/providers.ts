@@ -514,3 +514,79 @@ export async function generateFinalFromPlan(
     `Plan JSON:\n${planJson}\n\nContext:\n${context.join('\n')}\n${urlBlock}`;
   return await callGeminiProConfigurable(prompt, { json: true, schema });
 }
+
+/**
+ * Validate the Gemini API key on startup by fetching the configured model info.
+ * Returns an object with validation results including model details and tier hints.
+ * Throws on hard failures (invalid key, network error).
+ */
+export interface ApiKeyValidation {
+  valid: boolean;
+  model: string;
+  displayName?: string;
+  inputTokenLimit?: number;
+  outputTokenLimit?: number;
+  tier: 'free' | 'paid' | 'unknown';
+  tierDetail?: string;
+}
+
+export async function validateApiKey(): Promise<ApiKeyValidation> {
+  const model = MODEL;
+
+  // Step 1: Verify the key can access the model
+  let modelInfo: { name?: string; displayName?: string; inputTokenLimit?: number; outputTokenLimit?: number };
+  try {
+    modelInfo = await ai.models.get({ model });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('401') || msg.includes('UNAUTHENTICATED')) {
+      throw new Error(`Invalid GEMINI_API_KEY: authentication failed (401). Check your key.`);
+    }
+    if (msg.includes('403') || msg.includes('PERMISSION_DENIED')) {
+      throw new Error(`GEMINI_API_KEY lacks permission to access model "${model}" (403). Check API enablement and key restrictions.`);
+    }
+    if (msg.includes('404') || msg.includes('NOT_FOUND')) {
+      throw new Error(`Model "${model}" not found. Check GEMINI_MODEL env var.`);
+    }
+    throw new Error(`API key validation failed: ${msg}`);
+  }
+
+  // Step 2: Probe quota tier with a minimal generate call
+  let tier: 'free' | 'paid' | 'unknown' = 'unknown';
+  let tierDetail: string | undefined;
+  try {
+    await ai.models.generateContent({
+      model,
+      contents: 'ping',
+      config: { maxOutputTokens: 1 },
+    });
+    // If we get here, the key works for generation. We can't definitively
+    // determine tier from a success, but at least it's functional.
+    tier = 'unknown';
+    tierDetail = 'Key is functional. Tier cannot be determined from a successful call — check AI Studio or GCP Console for quota details.';
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('free_tier') || msg.includes('FreeTier')) {
+      tier = 'free';
+      tierDetail = 'API key is on FREE TIER. Rate limits: ~20 req/day/model. Link billing in GCP Console to upgrade.';
+    } else if (isRateLimitError(err)) {
+      // Rate limited but not explicitly free-tier — could be either tier
+      tier = 'unknown';
+      tierDetail = `Rate limited on probe: ${rateLimitSummary(err)}. This may indicate free-tier or heavy usage.`;
+    } else {
+      // Some other error on generate — key itself validated via models.get above
+      tier = 'unknown';
+      tierDetail = `Generation probe returned: ${msg.slice(0, 200)}`;
+    }
+  }
+
+  return {
+    valid: true,
+    model: modelInfo.name ?? model,
+    displayName: modelInfo.displayName,
+    inputTokenLimit: modelInfo.inputTokenLimit,
+    outputTokenLimit: modelInfo.outputTokenLimit,
+    tier,
+    tierDetail,
+  };
+}

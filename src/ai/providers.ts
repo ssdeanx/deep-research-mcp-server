@@ -554,9 +554,10 @@ export async function validateApiKey(): Promise<ApiKeyValidation> {
     throw new Error(`API key validation failed: ${msg}`);
   }
 
-  // Step 2: Probe quota tier via raw HTTP to inspect rate-limit headers.
-  // The SDK swallows response headers, so we make a direct fetch to the
-  // generateContent endpoint with a minimal payload.
+  // Step 2: Probe quota tier via raw HTTP to inspect response.
+  // The Gemini API does NOT return rate-limit headers, so we make a raw fetch
+  // and check: (a) if the error body mentions "free_tier", or (b) we parse the
+  // x-ratelimit headers if Google ever starts sending them.
   let tier: 'free' | 'paid' | 'unknown' = 'unknown';
   let tierDetail: string | undefined;
   const quotaLimits: Record<string, string> = {};
@@ -574,49 +575,50 @@ export async function validateApiKey(): Promise<ApiKeyValidation> {
       }),
     });
 
-    // Collect all rate-limit and quota headers
+    // Collect any rate-limit/quota headers (future-proofing)
     for (const [key, value] of res.headers.entries()) {
       if (key.startsWith('x-ratelimit') || key.includes('quota') || key.includes('retry')) {
         quotaLimits[key] = value;
       }
     }
 
-    // Tier detection from headers:
-    // Free tier typically has x-ratelimit-limit-requests: 20 (per day per model)
-    // Paid tier has much higher limits (e.g., 2000+)
+    // Header-based detection (if Google ever adds these)
     const requestLimit = res.headers.get('x-ratelimit-limit-requests');
     const dailyLimit = res.headers.get('x-ratelimit-limit-requests-per-day');
     const limitToCheck = dailyLimit || requestLimit;
-
     if (limitToCheck) {
       const limit = parseInt(limitToCheck, 10);
       if (!isNaN(limit)) {
-        if (limit <= 50) {
-          tier = 'free';
-          tierDetail = `FREE TIER detected (request limit: ${limit}). Rate limits are ~20 req/day/model. Link billing in GCP Console to upgrade.`;
-        } else {
-          tier = 'paid';
-          tierDetail = `Paid tier detected (request limit: ${limit}).`;
-        }
+        tier = limit <= 50 ? 'free' : 'paid';
+        tierDetail = tier === 'free'
+          ? `FREE TIER detected (request limit: ${limit}). Link billing in GCP Console to upgrade.`
+          : `Paid tier detected (request limit: ${limit}).`;
       }
     }
 
-    // Fallback: if no headers, try to detect from error body
-    if (tier === 'unknown' && !res.ok) {
+    // Body-based detection — check error responses for tier indicators
+    if (tier === 'unknown') {
       const body = await res.text();
       if (body.includes('free_tier') || body.includes('FreeTier')) {
         tier = 'free';
         tierDetail = 'FREE TIER detected from quota error. Rate limits: ~20 req/day/model. Link billing in GCP Console to upgrade.';
-      } else if (body.includes('RESOURCE_EXHAUSTED') || body.includes('429')) {
-        tierDetail = `Rate limited on probe. ${body.slice(0, 200)}`;
+      } else if (body.includes('API_KEY_INVALID') || body.includes('expired')) {
+        tier = 'unknown';
+        tierDetail = 'API key reported as invalid/expired by REST probe, but SDK models.get succeeded — key may work with SDK auth only.';
+      } else if (!res.ok) {
+        tierDetail = `REST probe returned ${res.status}: ${body.slice(0, 200)}`;
+      } else {
+        // Successful response — key works. Check if the response carries
+        // usageMetadata with a low RPD (requests per day) limit
+        try {
+          const json = JSON.parse(body);
+          const meta = json?.usageMetadata;
+          if (meta) {
+            quotaLimits['usageMetadata'] = JSON.stringify(meta);
+          }
+        } catch { /* ignore parse errors */ }
+        tierDetail = 'Key is functional. Google does not expose tier info in API responses — check AI Studio (aistudio.google.com/apikey) for quota tier.';
       }
-    }
-
-    if (tier === 'unknown') {
-      const headerCount = Object.keys(quotaLimits).length;
-      tierDetail = headerCount > 0
-        ? `Key is functional. Quota headers found but tier inconclusive: ${JSON.stringify(quotaLimits)}`
-        : 'Key is functional. No rate-limit headers returned — tier cannot be determined. Check AI Studio or GCP Console.';
     }
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);

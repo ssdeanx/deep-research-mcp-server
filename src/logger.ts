@@ -13,11 +13,12 @@ export const logger = pino({
             colorize: true,
             translateTime: 'SYS:standard',
             singleLine: false,
+            destination: 2, // stderr — keep stdout free for MCP JSON-RPC
           },
         },
       }
     : {}),
-});
+}, !pretty ? pino.destination(2) : undefined); // stderr when not using pino-pretty
 
 export function redactIfNeeded<T>(obj: T): T | string {
   const redacted = (process.env.PROGRESS_REDACT_BODIES || 'false').toLowerCase() === 'true';

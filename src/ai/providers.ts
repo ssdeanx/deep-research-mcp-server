@@ -517,7 +517,9 @@ export async function generateFinalFromPlan(
 
 /**
  * Validate the Gemini API key on startup by fetching the configured model info.
- * Returns an object with validation results including model details and tier hints.
+ * Probes the quota tier via raw HTTP to inspect rate-limit response headers
+ * (the SDK does not expose these).
+ * Returns an object with validation results including model details and tier.
  * Throws on hard failures (invalid key, network error).
  */
 export interface ApiKeyValidation {
@@ -528,6 +530,7 @@ export interface ApiKeyValidation {
   outputTokenLimit?: number;
   tier: 'free' | 'paid' | 'unknown';
   tierDetail?: string;
+  quotaLimits?: Record<string, string>;
 }
 
 export async function validateApiKey(): Promise<ApiKeyValidation> {
@@ -551,33 +554,73 @@ export async function validateApiKey(): Promise<ApiKeyValidation> {
     throw new Error(`API key validation failed: ${msg}`);
   }
 
-  // Step 2: Probe quota tier with a minimal generate call
+  // Step 2: Probe quota tier via raw HTTP to inspect rate-limit headers.
+  // The SDK swallows response headers, so we make a direct fetch to the
+  // generateContent endpoint with a minimal payload.
   let tier: 'free' | 'paid' | 'unknown' = 'unknown';
   let tierDetail: string | undefined;
+  const quotaLimits: Record<string, string> = {};
+
+  const endpoint = process.env.GEMINI_API_ENDPOINT || 'https://generativelanguage.googleapis.com';
+  const probeUrl = `${endpoint}/v1beta/models/${model}:generateContent?key=${API_KEY}`;
+
   try {
-    await ai.models.generateContent({
-      model,
-      contents: 'ping',
-      config: { maxOutputTokens: 1 },
+    const res = await fetch(probeUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: 'ping' }] }],
+        generationConfig: { maxOutputTokens: 1 },
+      }),
     });
-    // If we get here, the key works for generation. We can't definitively
-    // determine tier from a success, but at least it's functional.
-    tier = 'unknown';
-    tierDetail = 'Key is functional. Tier cannot be determined from a successful call — check AI Studio or GCP Console for quota details.';
+
+    // Collect all rate-limit and quota headers
+    for (const [key, value] of res.headers.entries()) {
+      if (key.startsWith('x-ratelimit') || key.includes('quota') || key.includes('retry')) {
+        quotaLimits[key] = value;
+      }
+    }
+
+    // Tier detection from headers:
+    // Free tier typically has x-ratelimit-limit-requests: 20 (per day per model)
+    // Paid tier has much higher limits (e.g., 2000+)
+    const requestLimit = res.headers.get('x-ratelimit-limit-requests');
+    const dailyLimit = res.headers.get('x-ratelimit-limit-requests-per-day');
+    const limitToCheck = dailyLimit || requestLimit;
+
+    if (limitToCheck) {
+      const limit = parseInt(limitToCheck, 10);
+      if (!isNaN(limit)) {
+        if (limit <= 50) {
+          tier = 'free';
+          tierDetail = `FREE TIER detected (request limit: ${limit}). Rate limits are ~20 req/day/model. Link billing in GCP Console to upgrade.`;
+        } else {
+          tier = 'paid';
+          tierDetail = `Paid tier detected (request limit: ${limit}).`;
+        }
+      }
+    }
+
+    // Fallback: if no headers, try to detect from error body
+    if (tier === 'unknown' && !res.ok) {
+      const body = await res.text();
+      if (body.includes('free_tier') || body.includes('FreeTier')) {
+        tier = 'free';
+        tierDetail = 'FREE TIER detected from quota error. Rate limits: ~20 req/day/model. Link billing in GCP Console to upgrade.';
+      } else if (body.includes('RESOURCE_EXHAUSTED') || body.includes('429')) {
+        tierDetail = `Rate limited on probe. ${body.slice(0, 200)}`;
+      }
+    }
+
+    if (tier === 'unknown') {
+      const headerCount = Object.keys(quotaLimits).length;
+      tierDetail = headerCount > 0
+        ? `Key is functional. Quota headers found but tier inconclusive: ${JSON.stringify(quotaLimits)}`
+        : 'Key is functional. No rate-limit headers returned — tier cannot be determined. Check AI Studio or GCP Console.';
+    }
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('free_tier') || msg.includes('FreeTier')) {
-      tier = 'free';
-      tierDetail = 'API key is on FREE TIER. Rate limits: ~20 req/day/model. Link billing in GCP Console to upgrade.';
-    } else if (isRateLimitError(err)) {
-      // Rate limited but not explicitly free-tier — could be either tier
-      tier = 'unknown';
-      tierDetail = `Rate limited on probe: ${rateLimitSummary(err)}. This may indicate free-tier or heavy usage.`;
-    } else {
-      // Some other error on generate — key itself validated via models.get above
-      tier = 'unknown';
-      tierDetail = `Generation probe returned: ${msg.slice(0, 200)}`;
-    }
+    tierDetail = `Tier probe failed (key was validated via models.get): ${msg.slice(0, 200)}`;
   }
 
   return {
@@ -588,5 +631,6 @@ export async function validateApiKey(): Promise<ApiKeyValidation> {
     outputTokenLimit: modelInfo.outputTokenLimit,
     tier,
     tierDetail,
+    quotaLimits: Object.keys(quotaLimits).length > 0 ? quotaLimits : undefined,
   };
 }

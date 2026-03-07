@@ -231,6 +231,7 @@ validateApiKey()
       outputTokenLimit: info.outputTokenLimit,
       tier: info.tier,
       tierDetail: info.tierDetail,
+      quotaLimits: info.quotaLimits,
     }, `API key validated — ${tierLabel}`);
 
     if (info.tier === 'free') {

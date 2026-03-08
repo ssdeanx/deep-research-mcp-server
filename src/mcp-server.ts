@@ -15,8 +15,9 @@ import { resolveOutputDir, writeResearchOutput } from './utils/output.js';
 // Get the directory name of the current module
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 
-// Load environment variables from .env.local
-config({ path: resolve(__dirname, '../.env.local'), override: true });
+// Load environment variables from .env.local as fallback defaults.
+// override: false means env vars from the MCP host (mcp.json) take precedence.
+config({ path: resolve(__dirname, '../.env.local'), override: false });
 
 // Log environment variables for debugging (excluding sensitive values)
 logger.info({ env: {

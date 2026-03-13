@@ -78,9 +78,9 @@ server.registerTool(
       flags: z.object({ grounding: z.boolean().optional(), urlContext: z.boolean().optional() }).optional(),
     }
   },
-  async ({ query, depth, breadth, existingLearnings = [], outputDir }): Promise<MCPResearchResult> => {
-    // 1. Create cache key
-    const cacheKey = hashKey({ query, depth, breadth, existingLearnings });
+  async ({ query, depth, breadth, existingLearnings = [], goal, outputDir }): Promise<MCPResearchResult> => {
+    // 1. Create cache key (include all request-shaping fields)
+    const cacheKey = hashKey({ query, depth, breadth, existingLearnings, goal: goal ?? '', outputDir: outputDir ?? '' });
 
     // 2. Check cache
     const cachedResult = deepResearchCache.get(cacheKey);

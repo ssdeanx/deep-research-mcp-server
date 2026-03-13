@@ -129,7 +129,8 @@ function generateProgressBar({
   width = 30,
   label
 }: ProgressBarParams): string {
-  const filled = Math.round((width * current) / total);
+  const safeTotal = total > 0 ? total : 1;
+  const filled = Math.round((width * current) / safeTotal);
   return `${label} [${'█'.repeat(filled)}${' '.repeat(width - filled)}]`;
 }
 
@@ -193,7 +194,8 @@ Existing Learnings: ${existingLearnings.join('\n')}
 
   // Get feedback from past interactions
   const researchResult = await conductResearch(query, depth);
-  const pastFeedback = await analyzePastFeedback(researchResult.analysis);
+  const analysisText = researchResult.analysis?.trim() || query;
+  const pastFeedback = await analyzePastFeedback(analysisText);
 
   // Use feedbackPromptTemplate and replace variables correctly
   const geminiPrompt = `${systemPrompt()}\n\n${context}\n\n${pastFeedback}\n\n${feedbackPromptTemplate
@@ -261,13 +263,12 @@ Existing Learnings: ${existingLearnings.join('\n')}
       process.stdout.write(`\r${bar}`);
     } catch {}
 
-    // Validate output before returning
-    const isValidOutput = validateAcademicOutput(feedbackResponse.analysis || '');
-    if (!isValidOutput) {
-      output.log('Generated feedback failed academic validation');
+    // Validate output: only reject if analysis is completely empty
+    if (!feedbackResponse.analysis || feedbackResponse.analysis.trim().length === 0) {
+      output.log('Generated feedback has empty analysis');
       return {
         analysis: 'Unable to generate valid feedback',
-        followUpQuestions: [] // Required by Zod schema
+        followUpQuestions: []
       };
     }
 

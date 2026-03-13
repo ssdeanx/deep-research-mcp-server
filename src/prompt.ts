@@ -126,20 +126,15 @@ export const feedbackPromptTemplate = `## Query Refinement Matrix
 - Research Depth Potential
 - Answerability Estimate
 
+**Query:** {{query}}
+**Number of questions to generate:** {{numQuestions}}
+
 **Response Schema:** (Return ONLY JSON matching this schema. No extra text.)
 \`\`\`json
 {
-  "followUpQuestions": {
-    "type": "array",
-    "items": {
-      "type": "object",
-      "properties": {
-        "question": {"type": "string"},
-        "purpose": {"type": "string", "enum": ["scope", "context", "precision"]},
-        "criticality": {"type": "number", "minimum": 1, "maximum": 3}
-      }
-    }
-  }
+  "followUpQuestions": ["string - a follow-up question to refine the research"],
+  "analysis": "string - detailed analysis of the query and research direction",
+  "confidenceScore": 0.8
 }
 \`\`\``;
 

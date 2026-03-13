@@ -539,20 +539,10 @@ async function deepResearch({
       newLearnings = geminiResult.learnings;
       newUrls = geminiResult.urls;
 
-      if (visitedUrls.includes(serpQuery.query)) {
-        output.log(`Already visited URL for query: ${serpQuery.query}, skipping.`);
-
-        return {
-          analysis: '',
-          content: '',
-          sources: [],
-          methodology: '',
-          limitations: '',
-          citations: [],
-          learnings: [],
-          visitedUrls: [],
-          firecrawlResults: { metadata: {} } as SearchResponse
-        }; // Return empty result to avoid affecting overall learnings
+      if (newUrls.some(url => visitedUrls.includes(url))) {
+        output.log(`Some URLs already visited for query: ${serpQuery.query}, deduplicating.`);
+        const dedupedUrls = newUrls.filter(url => !visitedUrls.includes(url));
+        newUrls = dedupedUrls;
       }
 
       try {
@@ -583,17 +573,8 @@ async function deepResearch({
         const newDepth = depth - 1;
 
         output.log("Researching deeper...");
-        const processResult = await processSerpResult({
-          query: serpQuery.query,
-          result: { ...result, metadata: { success: true, error: '' } } as SearchResponse,
-          numLearnings: 3,
-        });
-        // Merge Firecrawl learnings with Gemini grounding learnings (don't overwrite)
-        const firecrawlLearnings = processResult?.learnings ?? [];
-        if (firecrawlLearnings.length > 0) {
-          newLearnings = [...newLearnings, ...firecrawlLearnings];
-        }
-
+        // Skip Firecrawl processSerpResult since Firecrawl is disabled (result.data is always empty)
+        // Merge any existing learnings
         const allLearnings = [...learnings, ...newLearnings];
         const allUrls = [...visitedUrls, ...newUrls];
 
@@ -605,7 +586,7 @@ async function deepResearch({
           progress = {
             currentDepth: newDepth,
             currentBreadth: newBreadth,
-            completedQueries: progress.completedQueries + 1,
+            completedQueries: progress.completedQueries,
             currentQuery: serpQuery.query,
             totalDepth: progress.totalDepth,
             totalBreadth: progress.totalBreadth,

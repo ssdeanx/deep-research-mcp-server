@@ -7,7 +7,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 /** Path to the bundled report stylesheet. */
-const STYLESHEET_SOURCE = resolve(__dirname, '../../assets/report-style.css');
+const STYLESHEET_SOURCE = resolve(__dirname, '../../src/assets/report-style.css');
 
 /** Build a timestamped, slug-suffixed filename pair (report + learnings). */
 export function buildOutputPaths(
@@ -97,7 +97,7 @@ pdf_options:
   printBackground: true
   headerTemplate: >-
     <style>
-      section { width: 100%; font-size: 9px; font-family: Georgia, serif; color: #666; padding: 0 25mm; }
+      section { width: 100%; font-size: 9px; font-family: Georgia, serif; color: #667; padding: 0 25mm; }
     </style>
     <section>
       <span>${safeTitle}</span>
@@ -124,11 +124,12 @@ async function ensureStylesheet(outputDir: string): Promise<void> {
 async function generatePdf(mdPath: string): Promise<string | undefined> {
   try {
     const { mdToPdf } = await import('md-to-pdf');
+    const pdfDest = mdPath.replace(/\.md$/, '.pdf');
     const pdf = await mdToPdf(
       { path: mdPath },
-      { dest: mdPath.replace(/\.md$/, '.pdf') },
+      { basedir: dirname(mdPath), dest: pdfDest },
     );
-    return pdf?.filename;
+    return pdf?.filename ?? pdfDest;
   } catch (err) {
     // PDF generation is best-effort; log and continue
     console.error('[output] PDF generation failed:', err instanceof Error ? err.message : String(err));

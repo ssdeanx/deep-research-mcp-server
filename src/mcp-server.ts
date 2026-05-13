@@ -31,6 +31,7 @@ interface MCPResearchResult {
         learnings: string[];
         visitedUrls: string[];
         outputPath?: string;
+        pdfPath?: string;
         stats: {
             totalLearnings: number;
             totalSources: number;
@@ -139,7 +140,7 @@ server.registerTool(
 
       // Write full report to file — prefer parameter > env var > default
       const resolvedOutputDir = resolveOutputDir(outputDir, resolve(__dirname, '../output'));
-      const { reportPath: outputPath, learningsPath } = await writeResearchOutput({
+      const { reportPath: outputPath, learningsPath, pdfPath } = await writeResearchOutput({
         outputDir: resolvedOutputDir,
         query,
         report,
@@ -148,7 +149,7 @@ server.registerTool(
         depth: depth ?? 3,
         breadth: breadth ?? 3,
       });
-      logger.info({ outputPath, learningsPath }, 'Research output written to files');
+      logger.info({ outputPath, learningsPath, pdfPath }, 'Research output written to files');
 
       // Build a concise summary for the MCP response (first ~4000 chars + pointer to file)
       const MAX_INLINE = 4000;
@@ -168,6 +169,7 @@ server.registerTool(
           learnings: result.learnings,
           visitedUrls: result.visitedUrls,
           outputPath,
+          pdfPath,
           stats: {
             totalLearnings: result.learnings.length,
             totalSources: result.visitedUrls.length,

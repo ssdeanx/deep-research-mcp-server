@@ -1,5 +1,13 @@
-import { resolve } from 'node:path';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { resolve, dirname } from 'node:path';
+import { mkdir, writeFile, copyFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
+
+/** Path to the bundled report stylesheet. */
+const STYLESHEET_SOURCE = resolve(__dirname, '../../assets/report-style.css');
 
 /** Build a timestamped, slug-suffixed filename pair (report + learnings). */
 export function buildOutputPaths(
@@ -35,13 +43,23 @@ export async function writeResearchOutput(opts: {
   visitedUrls: string[];
   depth?: number;
   breadth?: number;
-}): Promise<{ reportPath: string; learningsPath: string }> {
+}): Promise<{ reportPath: string; learningsPath: string; pdfPath?: string }> {
   const dir = resolve(opts.outputDir);
   await mkdir(dir, { recursive: true });
 
   const { reportPath, learningsPath } = buildOutputPaths(dir, opts.query);
 
-  await writeFile(reportPath, opts.report, 'utf-8');
+  // Extract title from first H1 in report, or fall back to query
+  const titleMatch = opts.report.match(/^#\s+(.+)$/m);
+  const title = titleMatch?.[1]?.trim() ?? opts.query;
+
+  // Build report with PDF frontmatter
+  const reportWithFrontmatter = buildPdfFrontmatter(title) + opts.report;
+  await writeFile(reportPath, reportWithFrontmatter, 'utf-8');
+
+  // Ensure stylesheet is available next to report
+  await ensureStylesheet(dir);
+
   await writeFile(
     learningsPath,
     JSON.stringify(
@@ -61,5 +79,59 @@ export async function writeResearchOutput(opts: {
     'utf-8',
   );
 
-  return { reportPath, learningsPath };
+  // Generate PDF
+  const pdfPath = await generatePdf(reportPath);
+
+  return { reportPath, learningsPath, pdfPath };
+}
+
+/** Build YAML frontmatter for md-to-pdf with header/footer templates. */
+function buildPdfFrontmatter(title: string): string {
+  // Escape any quotes in the title for safe YAML embedding
+  const safeTitle = title.replace(/"/g, '\\"');
+  return `---
+stylesheet: ./report-style.css
+pdf_options:
+  format: a4
+  margin: 30mm 25mm
+  printBackground: true
+  headerTemplate: >-
+    <style>
+      section { width: 100%; font-size: 9px; font-family: Georgia, serif; color: #666; padding: 0 25mm; }
+    </style>
+    <section>
+      <span>${safeTitle}</span>
+    </section>
+  footerTemplate: >-
+    <section style="width:100%; font-size:9px; font-family:Georgia,serif; color:#666; text-align:center; padding:0 25mm;">
+      <div>
+        <span class="pageNumber"></span> / <span class="totalPages"></span>
+      </div>
+    </section>
+---
+`;
+}
+
+/** Ensure report-style.css exists in the output directory. */
+async function ensureStylesheet(outputDir: string): Promise<void> {
+  const dest = resolve(outputDir, 'report-style.css');
+  if (!existsSync(dest) && existsSync(STYLESHEET_SOURCE)) {
+    await copyFile(STYLESHEET_SOURCE, dest);
+  }
+}
+
+/** Convert a markdown file to PDF using md-to-pdf. Returns PDF path or undefined on failure. */
+async function generatePdf(mdPath: string): Promise<string | undefined> {
+  try {
+    const { mdToPdf } = await import('md-to-pdf');
+    const pdf = await mdToPdf(
+      { path: mdPath },
+      { dest: mdPath.replace(/\.md$/, '.pdf') },
+    );
+    return pdf?.filename;
+  } catch (err) {
+    // PDF generation is best-effort; log and continue
+    console.error('[output] PDF generation failed:', err instanceof Error ? err.message : String(err));
+    return undefined;
+  }
 }

@@ -143,7 +143,7 @@ ${
 
     // Save report + learnings to OUTPUT_DIR (env) or cwd
     const outDir = resolveOutputDir();
-    const { reportPath: reportFilename } = await writeResearchOutput({
+    const { reportPath: reportFilename, pdfPath } = await writeResearchOutput({
       outputDir: outDir,
       query: combinedQuery,
       report,
@@ -155,6 +155,7 @@ ${
 
     console.log(`\n\nFinal Report:\n\n${report}`);
     console.log(`\nReport has been saved to ${reportFilename}`);
+    if (pdfPath) console.log(`PDF generated: ${pdfPath}`);
   } catch (error) {
     console.error('Error during research process:', error); // More informative error log
     log(`\nAn error occurred during the research process: ${

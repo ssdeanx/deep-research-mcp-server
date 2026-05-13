@@ -7,6 +7,7 @@ import { callGeminiProConfigurable, generateBatch, generateBatchWithTools, trimP
 import { RecursiveCharacterTextSplitter, SemanticTextSplitter } from './ai/text-splitter.js';
 import { OutputManager } from './output-manager.js';
 import { generateGeminiPrompt, learningPromptTemplate, serpQueryPromptTemplate, systemPrompt } from './prompt.js';
+import { SourcedLearning } from './types.js';
 import { extractJsonFromText, isValidJSON, safeParseJSON, stringifyJSON } from './utils/json.js';
 import { isRateLimitError, rateLimitSummary } from './utils/errors.js';
 import { sanitizeReportContent } from './utils/sanitize.js';
@@ -22,6 +23,7 @@ export interface ResearchResult {
   limitations: string;
   citations: { reference: string; context?: string }[];
   learnings: string[];
+  sourcedLearnings: SourcedLearning[];
   visitedUrls: string[];
   firecrawlResults: SearchResponse; // Use actual Firecrawl type
   analysis: string;
@@ -36,6 +38,7 @@ export interface ProcessResult {
   limitations: string;
   citations: string[];
   learnings: string[];
+  sourcedLearnings: SourcedLearning[];
   visitedUrls: string[];
   firecrawlResults: SearchResponse;
   errors?: string[];
@@ -386,15 +389,32 @@ async function generateOutline(prompt: string, learnings: string[]): Promise<str
 }
 
 // Write academic report body from outline and learnings with inline citations
-async function writeReportFromOutline(outline: string, learnings: string[], urls: string[]): Promise<{ body: string; bibliography: string[] }> {
+async function writeReportFromOutline(outline: string, learnings: string[], urls: string[], sourcedLearnings?: SourcedLearning[]): Promise<{ body: string; bibliography: string[] }> {
   const cleanOutline = sanitizeReportContent(outline);
   const truncated = truncateLearnings(learnings);
   const cleanLearnings = truncated.map(sanitizeReportContent);
-  // Provide numbered URL list so the LLM can reference them as [1], [2], etc.
-  const numberedUrls = urls.map((url, i) => `[${i + 1}] ${url}`).join('\n');
+
+  // Build a deduplicated numbered source list from sourced learnings
+  const uniqueUrls = Array.from(new Set([
+    ...(sourcedLearnings ?? []).map(sl => sl.sourceUrl),
+    ...urls,
+  ])).filter(Boolean);
+  const numberedUrls = uniqueUrls.map((url, i) => `[${i + 1}] ${url}`).join('\n');
+
+  // Format sourced learnings with their source attribution so the LLM knows the provenance
+  let findingsSection: string;
+  if (sourcedLearnings && sourcedLearnings.length > 0) {
+    const urlToIndex = new Map(uniqueUrls.map((url, i) => [url, i + 1]));
+    findingsSection = sourcedLearnings
+      .map(sl => `- ${sanitizeReportContent(sl.text)} [source: ${urlToIndex.get(sl.sourceUrl) ?? '?'}]`)
+      .join('\n');
+  } else {
+    findingsSection = cleanLearnings.join('\n');
+  }
+
   try {
     const { SectionsJsonSchema: schema } = await import('./types.js');
-    const reportPrompt = `${systemPrompt()}\n\nYou are writing the body of an academic research paper. Use the outline and research findings below to produce well-structured prose.\n\n**Citation Requirements:**\n- Use numbered inline citations in the format [1], [2], [3] etc. referring to the source list below\n- Place citations at the end of the sentence or clause they support\n- Every factual claim must have at least one citation\n\n**Writing Style (STRICT):**\n- Write in flowing, connected paragraphs. Do NOT use bullet points or numbered lists anywhere in the body.\n- Never use em dashes (\u2014 or --). Use commas, semicolons, parentheses, or separate sentences instead.\n- Synthesize and analyze; do not merely list facts.\n- Write in an analytical, scholarly tone with proper transitions between ideas.\n\n**Output Format:**\nReturn JSON with 'sections' (array of markdown strings, one per outline section) and 'citations' (array of strings in the format "[n] Author/Source. Title. URL" for all sources actually cited).\n\nOutline:\n${cleanOutline}\n\nResearch Findings:\n${cleanLearnings.join("\n")}\n\nAvailable Sources (use [n] to cite):\n${numberedUrls}`;
+    const reportPrompt = `${systemPrompt()}\n\nYou are writing the body of an academic research paper. Use the outline and research findings below to produce well-structured prose.\n\n**Citation Requirements:**\n- Use numbered inline citations in the format [1], [2], [3] etc. referring to the source list below\n- Each finding is annotated with [source: n] indicating which source it came from. Use that number as the citation.\n- Place citations at the end of the sentence or clause they support\n- Every factual claim must have at least one citation\n- Only cite sources that are actually referenced in the findings\n\n**Writing Style (STRICT):**\n- Write in flowing, connected paragraphs. Do NOT use bullet points or numbered lists anywhere in the body.\n- Never use em dashes (\u2014 or --). Use commas, semicolons, parentheses, or separate sentences instead.\n- Synthesize and analyze; do not merely list facts.\n- Write in an analytical, scholarly tone with proper transitions between ideas.\n\n**Output Format:**\nReturn JSON with 'sections' (array of markdown strings, one per outline section) and 'citations' (array of strings in the format "[n] URL" for all sources actually cited in the text).\n\nOutline:\n${cleanOutline}\n\nResearch Findings (with source annotations):\n${findingsSection}\n\nSource List:\n${numberedUrls}`;
     const json = await callGeminiProConfigurable(reportPrompt, { json: true, schema });
     let parsed: { sections?: string[]; citations?: string[] } = {};
     try {
@@ -404,11 +424,11 @@ async function writeReportFromOutline(outline: string, learnings: string[], urls
       parsed = extractJsonFromText(json) as { sections?: string[]; citations?: string[] } ?? {};
     }
     const body = (parsed.sections ?? []).join('\n\n');
-    const bibliography = parsed.citations ?? urls.map((url, i) => `[${i + 1}] ${url}`);
+    const bibliography = parsed.citations ?? uniqueUrls.map((url, i) => `[${i + 1}] ${url}`);
     return { body: body || 'Report could not be generated.', bibliography };
   } catch (error) {
     output.log('Error in writeReportFromOutline:', { error: error instanceof Error ? error.message : String(error) });
-    return { body: 'Report could not be generated.', bibliography: urls.map((url, i) => `[${i + 1}] ${url}`) };
+    return { body: 'Report could not be generated.', bibliography: uniqueUrls.map((url, i) => `[${i + 1}] ${url}`) };
   }
 }
 
@@ -494,12 +514,12 @@ async function deepResearch({
 
   if (depth <= 0) {
     output.log('Reached research depth limit.');
-    return { content: '', sources: [], methodology: '', limitations: '', citations: [], learnings: [], visitedUrls: [], firecrawlResults: { metadata: {} } as SearchResponse, analysis: '' };
+    return { content: '', sources: [], methodology: '', limitations: '', citations: [], learnings: [], sourcedLearnings: [], visitedUrls: [], firecrawlResults: { metadata: {} } as SearchResponse, analysis: '' };
   }
 
   if (visitedUrls.length > 20) {
     output.log('Reached visited URLs limit.');
-    return { content: '', sources: [], methodology: '', limitations: '', citations: [], learnings: [], visitedUrls: [], firecrawlResults: { metadata: {} } as SearchResponse, analysis: '' };
+    return { content: '', sources: [], methodology: '', limitations: '', citations: [], learnings: [], sourcedLearnings: [], visitedUrls: [], firecrawlResults: { metadata: {} } as SearchResponse, analysis: '' };
   }
 
   let serpQueries: SerpQuery[];
@@ -517,7 +537,7 @@ async function deepResearch({
     output.log('generateSerpQueries failed', { error: serpError instanceof Error ? serpError.message : String(serpError) });
     return {
       content: '', sources: [], methodology: '', limitations: '', citations: [],
-      learnings: [], visitedUrls: [],
+      learnings: [], sourcedLearnings: [], visitedUrls: [],
       firecrawlResults: { metadata: {} } as SearchResponse, analysis: '',
       errors: isRateLimitError(serpError)
         ? [`Rate limit exceeded during SERP query generation: ${rateLimitSummary(serpError)}`]
@@ -529,6 +549,7 @@ async function deepResearch({
   const limitedProcessResult = async (serpQuery: SerpQuery): Promise<ProcessResult> => {
     output.log(`Processing serp query: ${serpQuery.query}...`);
     let newLearnings: string[] = [];
+    let newSourcedLearnings: SourcedLearning[] = [];
     let newUrls: string[] = [];
     try {
       output.log(`Generating Gemini prompt for query: ${serpQuery.query}...`);
@@ -539,6 +560,7 @@ async function deepResearch({
       const geminiResponseText = await callGeminiProConfigurable(prompt, { tools: [{ googleSearch: {} }] });
       const geminiResult = await processGeminiResponse(geminiResponseText);
       newLearnings = geminiResult.learnings;
+      newSourcedLearnings = geminiResult.sourcedLearnings;
       newUrls = geminiResult.urls;
 
       if (newUrls.some(url => visitedUrls.includes(url))) {
@@ -563,6 +585,7 @@ async function deepResearch({
             limitations: '',
             citations: [],
             learnings: [],
+            sourcedLearnings: [],
             visitedUrls: [],
             firecrawlResults: { metadata: {} } as SearchResponse
           };
@@ -625,6 +648,7 @@ async function deepResearch({
             limitations: deeper.limitations,
             citations: deeper.citations.map(c => c.reference),
             learnings: [...newLearnings, ...deeper.learnings],
+            sourcedLearnings: [...newSourcedLearnings, ...(deeper.sourcedLearnings ?? [])],
             visitedUrls: [...newUrls, ...deeper.visitedUrls],
             firecrawlResults: deeper.firecrawlResults,
           };
@@ -638,6 +662,7 @@ async function deepResearch({
             limitations: 'Current implementation focuses on text analysis only',
             citations: [],
             learnings: newLearnings,
+            sourcedLearnings: newSourcedLearnings,
             visitedUrls: newUrls,
             firecrawlResults: { metadata: { success: false, error: 'No metadata' }, ...result } as unknown as SearchResponse,
           };
@@ -657,6 +682,7 @@ async function deepResearch({
           limitations: '',
           citations: [],
           learnings: [],
+          sourcedLearnings: [],
           visitedUrls: [],
           firecrawlResults: { metadata: {} } as SearchResponse,
           errors: isRateLimitError(error)
@@ -684,6 +710,7 @@ async function deepResearch({
         limitations: '',
         citations: [],
         learnings: [],
+        sourcedLearnings: [],
         visitedUrls: [],
         firecrawlResults: { metadata: {} } as SearchResponse,
         errors: isRateLimitError(error)
@@ -699,6 +726,7 @@ async function deepResearch({
 
   visitedUrls = compact(results.flatMap((result: ProcessResult) => result?.visitedUrls));
   learnings = compact(results.flatMap((result: ProcessResult) => result?.learnings));
+  const sourcedLearnings: SourcedLearning[] = results.flatMap((result: ProcessResult) => result?.sourcedLearnings ?? []);
   const collectedErrors = compact(results.flatMap((result: ProcessResult) => (result as ProcessResult & { errors?: string[] })?.errors ?? []));
 
   const processedData = {
@@ -709,6 +737,7 @@ async function deepResearch({
     limitations: 'Current implementation focuses on text analysis only',
     citations: [],
     learnings: learnings,
+    sourcedLearnings: sourcedLearnings,
     visitedUrls: visitedUrls,
     firecrawlResults: { metadata: { success: false, error: 'Firecrawl disabled' }, data: [] } as SearchResponse,
   };
@@ -726,6 +755,7 @@ async function deepResearch({
 interface WriteFinalReportParams {
   prompt: string;
   learnings: string[];
+  sourcedLearnings?: SourcedLearning[];
   visitedUrls: string[];
   language?: string;
 }
@@ -733,6 +763,7 @@ interface WriteFinalReportParams {
 export async function writeFinalReport({
   prompt,
   learnings,
+  sourcedLearnings,
   visitedUrls,
   language,
 }: WriteFinalReportParams): Promise<string> {
@@ -772,7 +803,7 @@ export async function writeFinalReport({
   const reportLearnings = language
     ? [`**Language instruction: Write entirely in ${language}.**`, ...learnings]
     : learnings;
-  const { body: report, bibliography } = await writeReportFromOutline(outline, reportLearnings, visitedUrls);
+  const { body: report, bibliography } = await writeReportFromOutline(outline, reportLearnings, visitedUrls, sourcedLearnings);
   output.log("Report generated.");
 
   output.log("Generating summary...");
@@ -858,6 +889,7 @@ interface GeminiResponse {
 interface ProcessedGeminiResponse {
     analysis: string;
     learnings: string[];
+    sourcedLearnings: SourcedLearning[];
     urls: string[];
     citations: { reference: string; context: string }[];
 }
@@ -882,23 +914,33 @@ async function processGeminiResponse(geminiResponseText: string): Promise<Proces
   }
 
   const learnings: string[] = [];
+  const sourcedLearnings: SourcedLearning[] = [];
   const urls: string[] = [];
   let sanitizedLearnings: string[] | undefined;
   if (Array.isArray(responseData.items)) {
     responseData.items.forEach(item => {
+      const itemUrl = (item?.url && typeof item.url === 'string') ? item.url.trim() : '';
+
       // Add strict filtering for final research content
       if (item?.learning && typeof item.learning === 'string' &&
           !item.learning.includes('INTERNAL PROCESS:') &&
           !item.learning.startsWith('OUTLINE:') &&
           !item.learning.match(/^Step \d+:/)) {
-        learnings.push(item.learning.trim());
+        const text = item.learning.trim();
+        learnings.push(text);
+        if (itemUrl) sourcedLearnings.push({ text, sourceUrl: itemUrl });
       }
       if (item?.learnings && item.learnings.length > 0) {
         learnings.push(...item.learnings);
+        if (itemUrl) {
+          for (const l of item.learnings) {
+            sourcedLearnings.push({ text: l, sourceUrl: itemUrl });
+          }
+        }
       }
       // Keep URL extraction as-is
-      if (item?.url && typeof item.url === 'string') {
-        urls.push(item.url.trim());
+      if (itemUrl) {
+        urls.push(itemUrl);
       }
     });
 
@@ -917,6 +959,7 @@ async function processGeminiResponse(geminiResponseText: string): Promise<Proces
   return {
     analysis: '',
     learnings: (sanitizedLearnings ?? learnings).slice(0, 10),
+    sourcedLearnings,
     urls: Array.from(new Set(urls)),
     citations
   };
@@ -960,6 +1003,7 @@ export async function conductResearch(
       (r.match(/\[\[\d+\]\]/g) || []).map((ref: string) => ({ reference: ref }))
     ), // Extract citations from content
     learnings: [],
+    sourcedLearnings: [],
     visitedUrls: [],
     firecrawlResults: firecrawlResponse,
     analysis: ''
@@ -974,6 +1018,7 @@ const createEmptyResearchResult = (): ResearchResult => ({
   limitations: '',
   citations: [],
   learnings: [],
+  sourcedLearnings: [],
   visitedUrls: [],
   firecrawlResults: { metadata: {} } as SearchResponse,
   analysis: ''

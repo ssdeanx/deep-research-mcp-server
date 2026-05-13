@@ -132,6 +132,7 @@ server.registerTool(
       const report = await writeFinalReport({
         prompt: query,
         learnings: result.learnings,
+        sourcedLearnings: result.sourcedLearnings,
         visitedUrls: result.visitedUrls,
         language: language,
       });

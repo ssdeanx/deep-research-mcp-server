@@ -101,7 +101,7 @@ function createMcpServer(): McpServer {
           };
         }
 
-        const report = await writeFinalReport({ prompt: query, learnings: result.learnings, visitedUrls: result.visitedUrls, language });
+        const report = await writeFinalReport({ prompt: query, learnings: result.learnings, sourcedLearnings: result.sourcedLearnings, visitedUrls: result.visitedUrls, language });
         logger.info({ query }, 'Report generated');
 
         const resolvedOutputDir = resolveOutputDir(outputDir, resolve(__dirname, '../output'));

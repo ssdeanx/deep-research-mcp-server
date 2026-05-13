@@ -110,7 +110,7 @@ ${
     log('\nResearching your topic...');
     log('\nStarting research with progress tracking...\n');
 
-    const { learnings, visitedUrls } = await research({
+    const { learnings, sourcedLearnings, visitedUrls } = await research({
       query: combinedQuery,
       breadth,
       depth,
@@ -138,6 +138,7 @@ ${
     const report = await writeFinalReport({
       prompt: combinedQuery,
       learnings,
+      sourcedLearnings,
       visitedUrls,
     });
 

@@ -31,15 +31,14 @@ export const systemPrompt = () => {
     "Markdown formatting + self-correcting workflow"
   ];
 
-  // Web Research-Based Improvement: Add response format template
+  // Academic paper structure guidance
   const responseFormat = [
-    "**Response Structure:**",
-    "1. Executive Summary (3-5 bullet points)",
-    "2. Key Findings (categorized by relevance)",
-    "3. Methodology Description",
-    "4. Limitations Disclosure",
-    "5. Future Research Directions",
-    "6. Glossary of Technical Terms"
+    "**Output Structure:**",
+    "1. Abstract (concise summary of findings)",
+    "2. Thematic sections with inline citations [n]",
+    "3. Analysis and synthesis of sources",
+    "4. Discussion of implications",
+    "5. Numbered reference list"
   ].join("\n");
 
   // Add time-based research parameters

@@ -363,12 +363,12 @@ function truncateLearnings(learnings: string[], maxChars = 30000): string[] {
   return result;
 }
 
-// New helper function to generate an outline from the prompt and learnings (schema-based)
+// Generate a structured academic outline from the prompt and learnings
 async function generateOutline(prompt: string, learnings: string[]): Promise<string> {
   try {
     const { OutlineJsonSchema: schema } = await import('./types.js');
     const truncated = truncateLearnings(learnings);
-    const outlinePrompt = `${systemPrompt()}\n\nBased on the prompt and the following learnings, generate a detailed outline as JSON with an 'outline' array.\nPrompt: ${prompt}\nLearnings:\n${truncated.join("\n")}`;
+    const outlinePrompt = `${systemPrompt()}\n\nYou are structuring an academic research paper. Based on the research question and findings below, generate a detailed outline as JSON with an 'outline' array of section headings.\n\nRequirements:\n- Follow academic paper structure: Introduction, Literature Review/Background, Methodology (if applicable), Findings/Analysis (multiple sections), Discussion, Conclusion\n- Each entry should be a descriptive section heading\n- Organize findings thematically, not as a flat list\n- Do NOT include a "Key Learnings" or "Key Findings" section that merely lists bullet points\n\nResearch Question: ${prompt}\nFindings:\n${truncated.join("\n")}`;
     const json = await callGeminiProConfigurable(outlinePrompt, { json: true, schema });
     let parsed: { outline?: string[] } = {};
     try {
@@ -385,14 +385,16 @@ async function generateOutline(prompt: string, learnings: string[]): Promise<str
   }
 }
 
-// New helper function to write a report from the generated outline and learnings (schema-based)
-async function writeReportFromOutline(outline: string, learnings: string[]): Promise<string> {
+// Write academic report body from outline and learnings with inline citations
+async function writeReportFromOutline(outline: string, learnings: string[], urls: string[]): Promise<{ body: string; bibliography: string[] }> {
   const cleanOutline = sanitizeReportContent(outline);
   const truncated = truncateLearnings(learnings);
   const cleanLearnings = truncated.map(sanitizeReportContent);
+  // Provide numbered URL list so the LLM can reference them as [1], [2], etc.
+  const numberedUrls = urls.map((url, i) => `[${i + 1}] ${url}`).join('\n');
   try {
     const { SectionsJsonSchema: schema } = await import('./types.js');
-    const reportPrompt = `${systemPrompt()}\n\nUsing the following outline and learnings, produce a JSON with 'sections' (array of markdown strings) and optional 'citations'.\nOutline:\n${cleanOutline}\nLearnings:\n${cleanLearnings.join("\n")}`;
+    const reportPrompt = `${systemPrompt()}\n\nYou are writing the body of an academic research paper. Use the outline and research findings below to produce well-structured prose.\n\n**Citation Requirements:**\n- Use numbered inline citations in the format [1], [2], [3] etc. referring to the source list below\n- Place citations at the end of the sentence or clause they support\n- Every factual claim must have at least one citation\n- Synthesize findings into coherent paragraphs — do NOT produce bullet-point lists\n- Write in an analytical, scholarly tone\n\n**Output Format:**\nReturn JSON with 'sections' (array of markdown strings, one per outline section) and 'citations' (array of strings in the format "[n] Author/Source. Title. URL" for all sources actually cited).\n\nOutline:\n${cleanOutline}\n\nResearch Findings:\n${cleanLearnings.join("\n")}\n\nAvailable Sources (use [n] to cite):\n${numberedUrls}`;
     const json = await callGeminiProConfigurable(reportPrompt, { json: true, schema });
     let parsed: { sections?: string[]; citations?: string[] } = {};
     try {
@@ -402,11 +404,11 @@ async function writeReportFromOutline(outline: string, learnings: string[]): Pro
       parsed = extractJsonFromText(json) as { sections?: string[]; citations?: string[] } ?? {};
     }
     const body = (parsed.sections ?? []).join('\n\n');
-    const citations = parsed.citations?.length ? `\n\nReferences:\n${parsed.citations.map(c => `- ${c}`).join('\n')}` : '';
-    return body || `Report could not be generated.${citations}`;
+    const bibliography = parsed.citations ?? urls.map((url, i) => `[${i + 1}] ${url}`);
+    return { body: body || 'Report could not be generated.', bibliography };
   } catch (error) {
     output.log('Error in writeReportFromOutline:', { error: error instanceof Error ? error.message : String(error) });
-    return 'Report could not be generated.';
+    return { body: 'Report could not be generated.', bibliography: urls.map((url, i) => `[${i + 1}] ${url}`) };
   }
 }
 
@@ -443,10 +445,10 @@ async function generateTitle(prompt: string, learnings: string[]): Promise<strin
     try { parsed = JSON.parse(json) as { title?: string }; } catch {
       parsed = extractJsonFromText(json) as { title?: string } ?? {};
     }
-    return typeof parsed.title === 'string' ? parsed.title : 'Untitled Research Report';
+    return typeof parsed.title === 'string' ? parsed.title : prompt;
   } catch (error) {
     output.log('Error in generateTitle:', { error: error instanceof Error ? error.message : String(error) });
-    return 'Title could not be generated.';
+    return prompt;
   }
 }
 
@@ -725,13 +727,16 @@ interface WriteFinalReportParams {
   prompt: string;
   learnings: string[];
   visitedUrls: string[];
+  language?: string;
 }
 
 export async function writeFinalReport({
   prompt,
   learnings,
   visitedUrls,
+  language,
 }: WriteFinalReportParams): Promise<string> {
+  const langInstruction = language ? `\n\n**IMPORTANT: Write the ENTIRE report in ${language}. All headings, body text, analysis, and summaries must be in ${language}.**\n` : '';
   // 1. Create cache key
   let cacheKey: string;
   try {
@@ -759,15 +764,22 @@ export async function writeFinalReport({
   }
 
   output.log("Generating outline...");
-  const outline = await generateOutline(prompt, learnings);
+  const outlinePrompt = language ? `${prompt}${langInstruction}` : prompt;
+  const outline = await generateOutline(outlinePrompt, learnings);
   output.log("Outline generated:", { outline });
 
   output.log("Writing report from outline...");
-  const report = await writeReportFromOutline(outline, learnings);
+  const reportLearnings = language
+    ? [`**Language instruction: Write entirely in ${language}.**`, ...learnings]
+    : learnings;
+  const { body: report, bibliography } = await writeReportFromOutline(outline, reportLearnings, visitedUrls);
   output.log("Report generated.");
 
   output.log("Generating summary...");
-  const summary = await generateSummary(learnings);
+  const summaryLearnings = language
+    ? [`**Write this summary in ${language}.**`, ...learnings]
+    : learnings;
+  const summary = await generateSummary(summaryLearnings);
   output.log("Summary generated.");
 
   output.log("Generating title...");
@@ -783,23 +795,10 @@ ${summary}
 ## Table of Contents
 ${outline}
 
-## Introduction
-This report investigates the query: "${prompt}" using grounded web research with Gemini. The following sections synthesize findings, with citations inline where provided.
-
-## Body
 ${report}
 
-## Methodology
-Semantic chunking, grounded generation (Google Search tool), and schema-guided synthesis. Learnings were extracted from source content, deduplicated, and compiled.
-
-## Limitations
-Automated extraction may miss nuance or context from sources. Some links may be unavailable or rate-limited at retrieval time.
-
-## Key Learnings
-${learnings.map(learning => `- ${learning}`).join('\n')}
-
 ## References
-${visitedUrls.map(url => `- ${url}`).join('\n')}
+${bibliography.map(ref => `${ref}`).join('\n')}
 `;
 
   // Return the full report without truncation — callers handle file output

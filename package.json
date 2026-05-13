@@ -10,6 +10,7 @@
     "build": "tsc",
     "build:watch": "tsc --watch",
     "serve": "node --env-file=.env.local dist/mcp-server.js",
+    "serve:http": "node --env-file=.env.local dist/mcp-http-server.js",
     "docker": "tsx src/run.ts",
     "test": "echo \"Error: no test specified\" && exit 1"
   },

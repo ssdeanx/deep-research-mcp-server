@@ -70,6 +70,7 @@ server.registerTool(
     description: "Gemini-only deep research pipeline (Google Search grounding + URL context).",
     inputSchema: {
       query: z.string().min(1).describe("The research query to investigate"),
+      language: z.string().optional().describe("Language for the final report output (e.g. 'German', 'English', 'Spanish'). Defaults to English."),
       depth: z.number().min(1).max(5).optional().describe("How deep to go in the research tree (1-5)"),
       breadth: z.number().min(1).max(5).optional().describe("How broad to make each research level (1-5)"),
       existingLearnings: z.array(z.string()).optional().describe("Optional learnings to build upon"),
@@ -78,9 +79,9 @@ server.registerTool(
       flags: z.object({ grounding: z.boolean().optional(), urlContext: z.boolean().optional() }).optional(),
     }
   },
-  async ({ query, depth, breadth, existingLearnings = [], goal, outputDir }): Promise<MCPResearchResult> => {
+  async ({ query, language, depth, breadth, existingLearnings = [], goal, outputDir }): Promise<MCPResearchResult> => {
     // 1. Create cache key (include all request-shaping fields)
-    const cacheKey = hashKey({ query, depth, breadth, existingLearnings, goal: goal ?? '', outputDir: outputDir ?? '' });
+    const cacheKey = hashKey({ query, language: language ?? '', depth, breadth, existingLearnings, goal: goal ?? '', outputDir: outputDir ?? '' });
 
     // 2. Check cache
     const cachedResult = deepResearchCache.get(cacheKey);
@@ -130,7 +131,8 @@ server.registerTool(
       const report = await writeFinalReport({
         prompt: query,
         learnings: result.learnings,
-        visitedUrls: result.visitedUrls
+        visitedUrls: result.visitedUrls,
+        language: language,
       });
 
       logger.info({ query }, 'Report generated successfully');

@@ -3,6 +3,12 @@ export interface ResearchResult {
   visitedUrls: string[];
 }
 
+/** A learning attributed to a source URL for proper citation. */
+export interface SourcedLearning {
+  text: string;
+  sourceUrl: string;
+}
+
 // ===========================
 // JSON Schema (plain objects) for Gemini responses
 // ===========================

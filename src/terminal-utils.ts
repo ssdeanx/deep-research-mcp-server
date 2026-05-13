@@ -24,8 +24,9 @@ export function generateProgressBar({
   label,
   template = '{label} [{bar}] {percentage}%'
 }: ProgressBarParams): string {
-  const filled = Math.round((width * current) / total);
-  const percentage = Math.round((current / total) * 100);
+  const safeTotal = total > 0 ? total : 1;
+  const filled = Math.round((width * current) / safeTotal);
+  const percentage = Math.round((current / safeTotal) * 100);
   return template
     .replace('{label}', label)
     .replace('{bar}', '█'.repeat(filled) + ' '.repeat(width - filled))

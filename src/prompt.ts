@@ -31,15 +31,19 @@ export const systemPrompt = () => {
     "Markdown formatting + self-correcting workflow"
   ];
 
-  // Web Research-Based Improvement: Add response format template
+  // Academic paper structure guidance
   const responseFormat = [
-    "**Response Structure:**",
-    "1. Executive Summary (3-5 bullet points)",
-    "2. Key Findings (categorized by relevance)",
-    "3. Methodology Description",
-    "4. Limitations Disclosure",
-    "5. Future Research Directions",
-    "6. Glossary of Technical Terms"
+    "**Output Structure:**",
+    "1. Abstract (concise paragraph summarizing findings)",
+    "2. Thematic sections with inline citations [n]",
+    "3. Analysis and synthesis of sources",
+    "4. Discussion of implications",
+    "5. Numbered reference list",
+    "",
+    "**Writing Style (MANDATORY):**",
+    "- Write in flowing paragraphs. Never use bullet points or numbered lists in the report body.",
+    "- Never use em dashes (\u2014 or --). Use commas, semicolons, parentheses, or separate sentences.",
+    "- Prefer subordinate clauses and proper transitions over dashes."
   ].join("\n");
 
   // Add time-based research parameters
@@ -69,32 +73,25 @@ ${responseFormat}
 ${instructions.map((i, idx) => `${idx + 1}. ${i}`).join("\n")}`;
 };
 
-export const serpQueryPromptTemplate = `## Search Strategy Configuration
-**Query Type Distribution:**
-- Informational: 40%
-- Comparative: 25%
-- Technical: 20%
-- Exploratory: 15%
+export const serpQueryPromptTemplate = `You are a research assistant generating search queries.
 
-**Response Format Requirements:** (Return ONLY JSON matching this schema. No extra text.)
-\`\`\`json
-{
-  "queries": {
-    "type": "array",
-    "items": {
-      "type": "object",
-      "properties": {
-        "query": {"type": "string", "maxLength": 60},
-        "type": {"type": "string", "enum": ["informational", "comparative", "technical", "exploratory"]},
-        "expectedSources": {"type": "array", "items": {"type": "string"}}
-      },
-      "required": ["query", "type"]
-    },
-    "minItems": {{numQueries}},
-    "maxItems": {{numQueries}}
-  }
-}
-\`\`\``;
+**Research Goal:** {{researchGoal}}
+**Original Query:** {{initialQuery}}
+**Current Query:** {{query}}
+**Research Depth:** {{depth}} | **Breadth:** {{breadth}}
+
+**Existing Learnings (avoid duplication):**
+{{learnings.join("\\n")}}
+
+Generate exactly {{numQueries}} diverse search queries to investigate this topic thoroughly.
+Mix query types: informational (40%), comparative (25%), technical (20%), exploratory (15%).
+
+**You MUST respond with ONLY valid JSON (no markdown, no extra text):**
+[
+  { "query": "your search query here", "researchGoal": "what this query aims to discover" }
+]
+
+Return exactly {{numQueries}} items. Each query should be specific, under 60 characters, and explore a different angle of the topic.`;
 
 export const learningPromptTemplate = `## Content Analysis Protocol
 **Schema Version:** 2.1.0
@@ -133,20 +130,15 @@ export const feedbackPromptTemplate = `## Query Refinement Matrix
 - Research Depth Potential
 - Answerability Estimate
 
+**Query:** {{query}}
+**Number of questions to generate:** {{numQuestions}}
+
 **Response Schema:** (Return ONLY JSON matching this schema. No extra text.)
 \`\`\`json
 {
-  "followUpQuestions": {
-    "type": "array",
-    "items": {
-      "type": "object",
-      "properties": {
-        "question": {"type": "string"},
-        "purpose": {"type": "string", "enum": ["scope", "context", "precision"]},
-        "criticality": {"type": "number", "minimum": 1, "maximum": 3}
-      }
-    }
-  }
+  "followUpQuestions": ["string - a follow-up question to refine the research"],
+  "analysis": "string - detailed analysis of the query and research direction",
+  "confidenceScore": 0.8
 }
 \`\`\``;
 
@@ -160,10 +152,32 @@ export const generateGeminiPrompt = ({
   researchGoal: string,
   learnings: string[]
 }): string => {
-  // Implement actual logic using all parameters
-  return `Research Goal: ${researchGoal}
-          Query: ${query}
-          Learnings: ${learnings.join(', ')}`;
+  const existingContext = learnings.length > 0
+    ? `\nExisting learnings (build upon, do not repeat):\n${learnings.map((l, i) => `${i + 1}. ${l}`).join('\n')}\n`
+    : '';
+
+  return `You are a research assistant. Use Google Search to investigate the following query thoroughly.
+
+Research Goal: ${researchGoal}
+Query: ${query}
+${existingContext}
+Instructions:
+1. Search for relevant, authoritative sources on this topic.
+2. Extract key factual learnings — specific data points, findings, techniques, or insights.
+3. Each learning should be a single, self-contained, informative sentence.
+4. Include source URLs when available.
+
+**You MUST respond with ONLY valid JSON matching this schema (no markdown, no extra text):**
+{
+  "items": [
+    {
+      "learning": "A specific factual finding or insight from the research.",
+      "url": "https://source-url-if-available.com"
+    }
+  ]
+}
+
+Return 5-10 items. Each "learning" must be a complete, specific, factual statement.`;
 };
 // --- END REVISED generateGeminiPrompt FUNCTION ---
 

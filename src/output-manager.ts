@@ -47,19 +47,19 @@ export class OutputManager {
 
   private flushLogs() {
     try {
-      process.stdout.write(TERMINAL_CONTROLS.savePos);
-      process.stdout.write(this.logQueue.join('\n') + '\n');
+      // Use stderr to avoid corrupting MCP stdio protocol (stdout is reserved for JSON-RPC)
+      process.stderr.write(this.logQueue.join('\n') + '\n');
       this.logQueue = [];
     } finally {
       if (this.logTimer) {
         clearTimeout(this.logTimer);
+        this.logTimer = undefined;
       }
-      process.stdout.write(TERMINAL_CONTROLS.restorePos);
     }
   }
 
   static logCacheEviction(value: unknown) {
-    console.log(`Cache evicted: ${JSON.stringify(value)}`);
+    console.error(`Cache evicted: ${JSON.stringify(value)}`);
   }
   
   updateProgress(progress: ResearchProgress) {
@@ -68,9 +68,9 @@ export class OutputManager {
     }
 
     this.progressArea = [
-      `Depth:    [${this.getProgressBar(progress.totalDepth - progress.currentDepth, progress.totalDepth)}] ${Math.round((progress.totalDepth - progress.currentDepth) / progress.totalDepth * 100)}%`,
-      `Breadth:  [${this.getProgressBar(progress.totalBreadth - progress.currentBreadth, progress.totalBreadth)}] ${Math.round((progress.totalBreadth - progress.currentBreadth) / progress.totalBreadth * 100)}%`,
-      `Queries:  [${this.getProgressBar(progress.completedQueries, progress.totalQueries)}] ${Math.round(progress.completedQueries / progress.totalQueries * 100)}%`,
+      `Depth:    [${this.getProgressBar(progress.totalDepth - progress.currentDepth, progress.totalDepth)}] ${progress.totalDepth > 0 ? Math.round((progress.totalDepth - progress.currentDepth) / progress.totalDepth * 100) : 0}%`,
+      `Breadth:  [${this.getProgressBar(progress.totalBreadth - progress.currentBreadth, progress.totalBreadth)}] ${progress.totalBreadth > 0 ? Math.round((progress.totalBreadth - progress.currentBreadth) / progress.totalBreadth * 100) : 0}%`,
+      `Queries:  [${this.getProgressBar(progress.completedQueries, progress.totalQueries)}] ${progress.totalQueries > 0 ? Math.round(progress.completedQueries / progress.totalQueries * 100) : 0}%`,
       progress.currentQuery ? `Current:  ${progress.currentQuery}` : ''
     ];
     this.drawProgress();
@@ -78,7 +78,8 @@ export class OutputManager {
 
   private getProgressBar(value: number, total: number): string {
     const width = process.stdout.columns ? Math.min(30, process.stdout.columns - 20) : 30;
-    const filled = Math.round((width * value) / total);
+    const safeTotal = total > 0 ? total : 1;
+    const filled = Math.round((width * value) / safeTotal);
     return '█'.repeat(filled) + ' '.repeat(width - filled);
   }
 

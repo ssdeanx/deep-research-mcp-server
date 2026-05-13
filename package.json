@@ -10,6 +10,7 @@
     "build": "tsc",
     "build:watch": "tsc --watch",
     "serve": "node --env-file=.env.local dist/mcp-server.js",
+    "serve:http": "node --env-file=.env.local dist/mcp-http-server.js",
     "docker": "tsx src/run.ts",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
@@ -46,6 +47,7 @@
     "js-tiktoken": "^1.0.21",
     "kleur": "^4.1.5",
     "lru-cache": "^11.1.0",
+    "md-to-pdf": "^5.2.5",
     "node-nlp": "^4.27.0",
     "ohash": "^2.0.11",
     "p-limit": "^6.2.0",
@@ -54,6 +56,6 @@
     "zod": "^3.25.76"
   },
   "engines": {
-    "node": "20.x"
+    "node": ">=20"
   }
 }

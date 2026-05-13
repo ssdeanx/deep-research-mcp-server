@@ -7,6 +7,7 @@ import {
 } from './deep-research.js';
 import { generateFeedback } from './feedback.js';
 import { OutputManager } from './output-manager.js';
+import { resolveOutputDir, writeResearchOutput } from './utils/output.js';
 
 const output = new OutputManager();
 
@@ -109,7 +110,7 @@ ${
     log('\nResearching your topic...');
     log('\nStarting research with progress tracking...\n');
 
-    const { learnings, visitedUrls } = await research({
+    const { learnings, sourcedLearnings, visitedUrls } = await research({
       query: combinedQuery,
       breadth,
       depth,
@@ -137,15 +138,25 @@ ${
     const report = await writeFinalReport({
       prompt: combinedQuery,
       learnings,
+      sourcedLearnings,
       visitedUrls,
     });
 
-    // Save report to file
-    const reportFilename = 'output.md';
-    await fs.writeFile(reportFilename, report, 'utf-8');
+    // Save report + learnings to OUTPUT_DIR (env) or cwd
+    const outDir = resolveOutputDir();
+    const { reportPath: reportFilename, pdfPath } = await writeResearchOutput({
+      outputDir: outDir,
+      query: combinedQuery,
+      report,
+      learnings,
+      visitedUrls,
+      depth,
+      breadth,
+    });
 
     console.log(`\n\nFinal Report:\n\n${report}`);
     console.log(`\nReport has been saved to ${reportFilename}`);
+    if (pdfPath) console.log(`PDF generated: ${pdfPath}`);
   } catch (error) {
     console.error('Error during research process:', error); // More informative error log
     log(`\nAn error occurred during the research process: ${

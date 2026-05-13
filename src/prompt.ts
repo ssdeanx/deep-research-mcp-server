@@ -34,11 +34,16 @@ export const systemPrompt = () => {
   // Academic paper structure guidance
   const responseFormat = [
     "**Output Structure:**",
-    "1. Abstract (concise summary of findings)",
+    "1. Abstract (concise paragraph summarizing findings)",
     "2. Thematic sections with inline citations [n]",
     "3. Analysis and synthesis of sources",
     "4. Discussion of implications",
-    "5. Numbered reference list"
+    "5. Numbered reference list",
+    "",
+    "**Writing Style (MANDATORY):**",
+    "- Write in flowing paragraphs. Never use bullet points or numbered lists in the report body.",
+    "- Never use em dashes (\u2014 or --). Use commas, semicolons, parentheses, or separate sentences.",
+    "- Prefer subordinate clauses and proper transitions over dashes."
   ].join("\n");
 
   // Add time-based research parameters

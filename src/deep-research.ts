@@ -394,7 +394,7 @@ async function writeReportFromOutline(outline: string, learnings: string[], urls
   const numberedUrls = urls.map((url, i) => `[${i + 1}] ${url}`).join('\n');
   try {
     const { SectionsJsonSchema: schema } = await import('./types.js');
-    const reportPrompt = `${systemPrompt()}\n\nYou are writing the body of an academic research paper. Use the outline and research findings below to produce well-structured prose.\n\n**Citation Requirements:**\n- Use numbered inline citations in the format [1], [2], [3] etc. referring to the source list below\n- Place citations at the end of the sentence or clause they support\n- Every factual claim must have at least one citation\n- Synthesize findings into coherent paragraphs — do NOT produce bullet-point lists\n- Write in an analytical, scholarly tone\n\n**Output Format:**\nReturn JSON with 'sections' (array of markdown strings, one per outline section) and 'citations' (array of strings in the format "[n] Author/Source. Title. URL" for all sources actually cited).\n\nOutline:\n${cleanOutline}\n\nResearch Findings:\n${cleanLearnings.join("\n")}\n\nAvailable Sources (use [n] to cite):\n${numberedUrls}`;
+    const reportPrompt = `${systemPrompt()}\n\nYou are writing the body of an academic research paper. Use the outline and research findings below to produce well-structured prose.\n\n**Citation Requirements:**\n- Use numbered inline citations in the format [1], [2], [3] etc. referring to the source list below\n- Place citations at the end of the sentence or clause they support\n- Every factual claim must have at least one citation\n\n**Writing Style (STRICT):**\n- Write in flowing, connected paragraphs. Do NOT use bullet points or numbered lists anywhere in the body.\n- Never use em dashes (\u2014 or --). Use commas, semicolons, parentheses, or separate sentences instead.\n- Synthesize and analyze; do not merely list facts.\n- Write in an analytical, scholarly tone with proper transitions between ideas.\n\n**Output Format:**\nReturn JSON with 'sections' (array of markdown strings, one per outline section) and 'citations' (array of strings in the format "[n] Author/Source. Title. URL" for all sources actually cited).\n\nOutline:\n${cleanOutline}\n\nResearch Findings:\n${cleanLearnings.join("\n")}\n\nAvailable Sources (use [n] to cite):\n${numberedUrls}`;
     const json = await callGeminiProConfigurable(reportPrompt, { json: true, schema });
     let parsed: { sections?: string[]; citations?: string[] } = {};
     try {
@@ -417,7 +417,7 @@ async function generateSummary(learnings: string[]): Promise<string> {
   try {
     const { SummaryJsonSchema: schema } = await import('./types.js');
     const truncated = truncateLearnings(learnings);
-    const summaryPrompt = `${systemPrompt()}\n\nReturn JSON with a single 'summary' string for the following learnings:\nLearnings:\n${truncated.join("\n")}`;
+    const summaryPrompt = `${systemPrompt()}\n\nReturn JSON with a single 'summary' string (a concise abstract paragraph, no bullet points, no em dashes) for the following learnings:\nLearnings:\n${truncated.join("\n")}`;
     const json = await callGeminiProConfigurable(summaryPrompt, { json: true, schema });
     let parsed: { summary?: string } = {};
     try {
